@@ -2,13 +2,16 @@
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
-from relay import HOME, Fault, Relay, create, exclusive, load, write
+from engines import Engines
+from relay import HOME, Fault, Relay, create, exclusive, health, load, write
 
 HERE = Path(__file__).resolve().parent
 
@@ -16,11 +19,25 @@ HERE = Path(__file__).resolve().parent
 def start(root, resume=False):
     if root.parent.resolve() != (HOME / "runs").resolve():
         raise Fault("path")
-    exe = Path(sys.executable).with_name("pythonw.exe")
+    tail = ["-B", str(HERE / "worker.py"), "run", root.name] + (
+        ["--resume"] if resume else []
+    )
+    if os.name == "nt":
+        exe = Path(sys.executable).with_name("pythonw.exe")
+        if not exe.is_file():
+            exe = Path(sys.executable)
+        return subprocess.Popen(
+            [str(exe)] + tail,
+            creationflags=subprocess.CREATE_NO_WINDOW
+            | subprocess.CREATE_NEW_PROCESS_GROUP,
+            cwd=HERE,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
     return subprocess.Popen(
-        [str(exe), "-B", str(HERE / "worker.py"), "run", root.name]
-        + (["--resume"] if resume else []),
-        creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
+        [sys.executable] + tail,
+        start_new_session=True,
         cwd=HERE,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
@@ -51,24 +68,82 @@ def launch(root, resume=False):
     return start(root, resume)
 
 
+def probe_once(model=None):
+    engines = Engines(model=model)
+    summary = {}
+    for who in ("codex", "gemini"):
+        try:
+            with tempfile.TemporaryDirectory() as cwd:
+                windows = engines.probe(who, Path(cwd))
+                low, reset = health(windows, time.time())
+                summary[who] = {
+                    "remaining_fraction": low,
+                    "resets_at": reset,
+                    "windows": windows,
+                }
+        except Fault as exc:
+            summary[who] = {"error": exc.kind}
+    return summary
+
+
+def list_runs():
+    runs_dir = HOME / "runs"
+    if not runs_dir.exists():
+        return []
+    rows = []
+    for root in sorted(runs_dir.glob("*"), reverse=True):
+        try:
+            s = load(root / "STATE.json")
+            t = load(root / "TASK.json")
+            rows.append(
+                {
+                    "id": root.name,
+                    "goal": t.get("goal", ""),
+                    "engine": s.get("engine"),
+                    "step": f"{s.get('step', 0)}/{len(t.get('steps', []))}",
+                    "switches": s.get("switches", 0),
+                    "status": s.get("status"),
+                    "reason": s.get("reason", ""),
+                }
+            )
+        except (OSError, ValueError, KeyError):
+            continue
+    return rows
+
+
 if __name__ == "__main__":
-    p = argparse.ArgumentParser()
-    p.add_argument("action", choices=["submit", "run", "status", "pause"])
-    p.add_argument("target")
+    p = argparse.ArgumentParser(description="AI Relay background worker & CLI")
+    p.add_argument(
+        "action",
+        choices=["submit", "run", "resume", "status", "pause", "probe", "list"],
+    )
+    p.add_argument("target", nargs="?")
     p.add_argument("--resume", action="store_true")
+    p.add_argument("--model", default=None)
     args = p.parse_args()
-    if args.action == "submit":
+    if args.action == "probe":
+        print(json.dumps(probe_once(args.model), ensure_ascii=False, indent=2))
+    elif args.action == "list":
+        print(json.dumps(list_runs(), ensure_ascii=False, indent=2))
+    elif args.action == "submit":
+        if not args.target:
+            p.error("submit requires a task JSON path")
         root = create(load(Path(args.target)))
         launch(root)
         print(root)
     else:
-        if not re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{6}", args.target):
+        if not args.target or not re.fullmatch(
+            r"\d{8}-\d{6}-[0-9a-f]{6}", args.target
+        ):
             p.error("invalid id")
         root = HOME / "runs" / args.target
         if args.action == "pause":
             write(root / "pause", "pause")
         elif args.action == "status":
-            print(json.dumps(load(root / "STATE.json"), ensure_ascii=False))
+            print(json.dumps(load(root / "STATE.json"), ensure_ascii=False, indent=2))
+        elif args.action == "resume":
+            launch(root, resume=True)
+            print("resumed", root.name)
         else:
             (root / "service").mkdir(exist_ok=True)
             try:

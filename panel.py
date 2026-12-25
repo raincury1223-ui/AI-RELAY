@@ -2,6 +2,7 @@
 
 import os
 import queue
+import subprocess
 import sys
 import tempfile
 import threading
@@ -44,7 +45,7 @@ WHY = dict(
     interrupted="上次意外退出",
     missing_gemini="未找到 agy",
     missing_codex="未找到 Codex",
-    size="文本超过 64 KB",
+    size="文本超过大小上限",
     filename="文件名或类型不支持",
     link="不接受链接文件",
     duplicate="文件名冲突",
@@ -56,6 +57,15 @@ WHY = dict(
     steps="需提供 1 至 32 步",
     goal="请填写任务目标",
 )
+
+
+def open_folder(path):
+    if os.name == "nt":
+        os.startfile(path)
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(path)])
+    else:
+        subprocess.Popen(["xdg-open", str(path)])
 
 
 def reason(kind):
@@ -120,7 +130,9 @@ class Panel:
         self.refreshing = False
         self.signature = None
         r.title("AI Relay  ·  双向任务接力")
-        r.iconbitmap(str(Path(__file__).with_name("relay.ico")))
+        ico = Path(__file__).with_name("relay.ico")
+        if os.name == "nt" and ico.is_file():
+            r.iconbitmap(str(ico))
         r.configure(bg=BG)
         w = min(970, r.winfo_screenwidth() - 60)
         h = min(760, r.winfo_screenheight() - 90)
@@ -212,6 +224,7 @@ class Panel:
         ).pack(anchor="w", pady=6)
         e = line(new)
         right(button(e, "开始托管", self.submit, True))
+        right(button(e, "导入 JSON 任务", self.import_json))
         right(button(e, "填入示例", self.example))
         left(label(e, "剩余 10% 时预警  ·  最多换手 4 次  ·  保留原文件", 9, MUTE))
         m = self.manage
@@ -336,6 +349,32 @@ class Panel:
         except Exception as ex:
             self.warn(ex)
 
+    def import_json(self):
+        path = filedialog.askopenfilename(
+            title="选择任务 JSON 文件（如 examples/kinetics_pipeline.json）",
+            filetypes=[("JSON files", "*.json"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            spec = load(Path(path))
+            from relay import validate
+
+            validate(spec)
+            if not messagebox.askyesno(
+                "确认导入并托管",
+                f"确认提交该多步任务并允许 Codex 与 Gemini 处理其中内容？\n\n目标：{spec['goal'][:80]}\n步骤数：{len(spec['steps'])}",
+            ):
+                return
+            root = create(spec)
+            launch(root)
+            self.note.select(self.manage)
+            self.update_tasks()
+            self.tree.selection_set(root.name)
+            self.tree.see(root.name)
+        except Exception as ex:
+            self.warn(ex)
+
     def action(self, mode):
         if not self.tree.selection():
             return
@@ -347,10 +386,10 @@ class Panel:
             if mode == "resume" and s["status"] != "done":
                 launch(root, True)
             if mode == "folder":
-                os.startfile(root)
+                open_folder(root)
             if mode == "result":
                 if s["status"] == "done":
-                    os.startfile(root / "result")
+                    open_folder(root / "result")
                 else:
                     messagebox.showinfo(
                         "AI Relay",
@@ -383,7 +422,10 @@ class Panel:
         threading.Thread(target=work, daemon=True).start()
 
     def update_tasks(self):
-        for root in sorted((HOME / "runs").glob("*")):
+        runs_dir = HOME / "runs"
+        if not runs_dir.exists():
+            return
+        for root in sorted(runs_dir.glob("*")):
             try:
                 s = load(root / "STATE.json")
                 if root.name not in self.tasks:

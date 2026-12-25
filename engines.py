@@ -50,12 +50,36 @@ def agy_fault(text):
     return Fault(classify_error(text))
 
 
+def default_gemini_model():
+    return os.environ.get("AI_RELAY_GEMINI_MODEL", "").strip() or "gemini-4-neon-high"
+
+
 def binary(name):
+    env_key = "AI_RELAY_CODEX_BIN" if name == "codex" else "AI_RELAY_AGY_BIN"
+    override = os.environ.get(env_key, "").strip()
+    if override:
+        if Path(override).is_file():
+            return override
+        raise Fault("missing_" + name)
+
+    is_win = os.name == "nt"
     if name == "gemini":
-        path = Path(os.environ["LOCALAPPDATA"]) / "agy/bin/agy.exe"
-        if path.is_file():
-            return str(path)
-    p = shutil.which("codex.exe" if name == "codex" else "agy.exe")
+        if is_win:
+            local = os.environ.get("LOCALAPPDATA")
+            if local:
+                path = Path(local) / "agy/bin/agy.exe"
+                if path.is_file():
+                    return str(path)
+        else:
+            path = Path.home() / ".local/bin/agy"
+            if path.is_file():
+                return str(path)
+    exe = (
+        ("codex.exe" if name == "codex" else "agy.exe")
+        if is_win
+        else ("codex" if name == "codex" else "agy")
+    )
+    p = shutil.which(exe)
     if not p and name == "codex":
         saved = ROOT / "codex.path"
         if (
@@ -221,8 +245,8 @@ def codex_step(prompt, cwd, timeout, conversation=False):
 
 
 class Engines:
-    def __init__(self, model="gemini-4-neon-high"):
-        self.model = model
+    def __init__(self, model=None):
+        self.model = default_gemini_model() if model is None else model
 
     def probe(self, name, cwd):
         if name == "codex":
@@ -232,7 +256,11 @@ class Engines:
         code, out, err = run(agy() + ["usage", "--json"], cwd, timeout=40)
         if code:
             raise agy_fault(err + " " + out)
-        return parse_usage(json.loads(out), self.model, time.time())
+        try:
+            payload = json.loads(out)
+        except ValueError:
+            return []
+        return parse_usage(payload, self.model, time.time())
 
     def run_step(self, name, prompt, cwd, timeout, conversation=False):
         if name == "codex":

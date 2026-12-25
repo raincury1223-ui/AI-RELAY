@@ -154,3 +154,59 @@ class Desktop(unittest.TestCase):
     def test_id(self):
         with self.assertRaises(Fault):
             d.path_for("codex", "../private")
+
+    def test_trailing_partial_jsonl_and_preview_title(self):
+        ident = str(uuid.uuid4())
+        folder = d.path_for("gemini", ident)
+        folder.mkdir(parents=True, exist_ok=True)
+        p = d.transcript(ident)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        write(
+            p,
+            '{"type":"USER_INPUT","source":"USER_EXPLICIT","content":"推导 Arrhenius 活化能置信区间","step_index":1}\n'
+            '{"type":"PLANNER_RESPONSE","status":"DONE","content":"好的，如下："}\n'
+            '{"type":"PLANNER_RESPONSE","status":"IN_PROGR',
+        )
+        turn, failed, msgs = d.gemini_snapshot(ident, folder)
+        self.assertEqual(turn, "1")
+        self.assertFalse(failed)
+        self.assertEqual(len(msgs), 2)
+        self.assertIn("Arrhenius", d._gemini_preview(p))
+
+    def test_malformed_checkpoint_raises_fault(self):
+        write(self.folder / "checkpoint.json", "{not valid json")
+        with self.assertRaisesRegex(Fault, "checkpoint"):
+            d.continuation_prompt(self.folder, "second", self.turn[2])
+        write(self.folder / "checkpoint.json", '{"turn":"second","note":123}')
+        with self.assertRaisesRegex(Fault, "checkpoint"):
+            d.continuation_prompt(self.folder, "second", self.turn[2])
+
+    def test_setup_desktop_status_and_unregister(self):
+        import json
+        import setup_desktop
+
+        cfg = d.BASE / "hooks.json"
+        lnk = d.BASE / "AI Relay Desktop Monitor.lnk"
+        d.BASE.mkdir(parents=True, exist_ok=True)
+        write(
+            cfg,
+            json.dumps(
+                {
+                    "user-lint": {"Stop": []},
+                    "ai-relay-desktop": {"Stop": [{"hooks": []}]},
+                }
+            ),
+        )
+        write(lnk, "shortcut-stub")
+        self.assertEqual(
+            setup_desktop.status(cfg, lnk),
+            {"hook_registered": True, "startup_shortcut": True},
+        )
+        res = setup_desktop.unregister(cfg, lnk)
+        self.assertEqual(res, {"removed_hook": True, "removed_shortcut": True})
+        self.assertEqual(
+            setup_desktop.status(cfg, lnk),
+            {"hook_registered": False, "startup_shortcut": False},
+        )
+        remaining = json.loads(cfg.read_text(encoding="utf-8"))
+        self.assertEqual(list(remaining.keys()), ["user-lint"])

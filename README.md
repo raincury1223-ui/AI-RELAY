@@ -1,6 +1,6 @@
 # AI Relay
 
-[English](README.en.md) · [MIT 许可证](LICENSE) · [快速开始](#快速开始) · [桌面截图](#桌面截图)
+[English](README.en.md) · [架构规范 RFC-001](docs/RFC-001.md) · [MIT 许可证](LICENSE) · [快速开始](#快速开始) · [桌面截图](#桌面截图)
 
 **在 Windows 上，让 Codex 和 Gemini 接着完成同一个任务。** AI Relay 使用两端的官方 CLI，在本机保存进度。你可以把一份文档拆成几步交给它处理，也可以只为某条桌面对话开启自动续答。
 
@@ -40,17 +40,17 @@ python -B -m unittest discover -v
 python -B panel.py
 ```
 
-点击 **刷新额度**。如果找不到 Codex，请把 `codex.exe` 所在目录加入 PATH，或将其完整路径写入项目根目录的 `codex.path`。Antigravity CLI 可从默认安装目录或 PATH 启动。用 `agy models` 确认账号可用的模型，当前适配器使用 `gemini-4-neon-high`。
+点击 **刷新额度**。如果找不到 CLI，可通过环境变量 `AI_RELAY_CODEX_BIN` / `AI_RELAY_AGY_BIN` 指定可执行文件路径（或将 `codex.exe` 完整路径写入项目根目录的 `codex.path`）。用 `agy models` 确认账号可用的模型：适配器默认使用 `gemini-4-neon-high`，也可以通过环境变量 `AI_RELAY_GEMINI_MODEL`（如设为 `gemini-4-hydrogen`）或在任务 JSON 中设置 `"gemini_model"` 按需切换。
 
 ## 两种接力方式
 
 ### 托管任务
 
-1. 打开 **新建任务**，点击 **填入示例**，或填写目标、步骤和输出文件名。输入文件可选，支持 UTF-8 文本和代码。
+1. 打开 **新建任务**，点击 **填入示例**、自行填写步骤，或点击 **导入 JSON 任务** 直接加载多文件复杂任务（如 [`examples/kinetics_pipeline.json`](examples/kinetics_pipeline.json)）。输入文件可选，支持 UTF-8 文本和代码。
 2. 在 **最终必须包含** 中填写要核对的词语，多项用 `|` 分隔。确认允许两端处理这些文本后，点击 **开始托管**。
 3. 在 **任务与结果** 中查看进度。点击 **查看结果** 打开产物目录，审阅后自行合入原项目。
 
-每步给出一个文件的完整新版本。调度器保存通过检查的快照，接手方从最近的有效版本继续。程序检查非空、指定内容和可选的精确匹配，并对 Python 和 JSON 做语法检查。程序不会运行生成的代码。单次请求约 64 KB，包含任务、输入、历史摘要和 JSON 开销。
+每步给出一个文件的完整新版本。调度器保存通过检查的快照，接手方从最近的有效版本继续。程序支持检查非空、最小字数、必须包含（`contains`）、禁止包含（`not_contains`，如禁用 `TODO`）、多行正则（`regex`）和精确匹配（`exact`），并对 Python 和 JSON 自动做语法检查。程序不会运行生成的代码。单次请求默认上限 64 KB（可在 JSON 中通过 `max_bytes` 放宽至 256 KB）。
 
 步骤之间会检查可用额度。默认情况下，当前端剩余比例降至 10% 或以下且另一端高于预警线时换手。若执行中明确耗尽，另一端可重跑未完成的步骤。两端都耗尽时等待复查。每项任务最多换手 4 次。普通 429 会有限重试，登录、审批或超时问题会暂停任务。
 
@@ -68,9 +68,14 @@ python -B panel.py
 
 ```powershell
 python -B setup_desktop.py
+python -B setup_desktop.py --status
 ```
 
-脚本会保留其他配置，遇到同名条目会停止。移除集成时，删除 `~/.gemini/config/hooks.json` 中的 `ai-relay-desktop` 条目及 Windows 启动目录中的 `AI Relay Desktop Monitor.lnk`。
+脚本会保留其他配置，遇到同名条目会停止。移除集成时，直接运行一键卸载命令即可自动清理 `hooks.json` 中的 `ai-relay-desktop` 条目与 Windows 启动目录快捷方式：
+
+```powershell
+python -B setup_desktop.py --uninstall
+```
 
 任务和会话记录保存在 `%LOCALAPPDATA%\AI-Relay`，其中包含明文输入与答复。只提交允许两家服务处理的内容。自动筛查只能识别部分常见的敏感信息。
 
@@ -96,7 +101,7 @@ python -B setup_desktop.py
 }
 ```
 
-运行 `python -B worker.py submit task.json`，在返回的目录中查看 `STATE.json` 和 `result/number.txt`。预期结果为 `30`。
+运行 `python -B worker.py submit task.json`，在返回的目录中查看 `STATE.json` 和 `result/number.txt`（预期结果为 `30`）。此外还支持 `python -B worker.py probe`（单次查双端额度）、`python -B worker.py list`（列出历史任务）、`python -B worker.py pause <id>` 与 `python -B worker.py resume <id>`，或直接提交 6 步长任务示例 `python -B worker.py submit examples/kinetics_pipeline.json`。
 
 </details>
 

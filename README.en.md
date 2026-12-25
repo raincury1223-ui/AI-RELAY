@@ -1,6 +1,6 @@
 # AI Relay
 
-[简体中文](README.md) · [MIT License](LICENSE) · [Quick start](#quick-start) · [Desktop screenshots](#desktop-screenshots)
+[简体中文](README.md) · [Architecture Spec (RFC-001)](docs/RFC-001.md) · [MIT License](LICENSE) · [Quick start](#quick-start) · [Desktop screenshots](#desktop-screenshots)
 
 **Continue a task across Codex and Gemini on Windows.** AI Relay uses the official CLIs and saves progress locally. You can split a document into steps or enable automatic continuation for a single desktop chat.
 
@@ -40,17 +40,17 @@ python -B -m unittest discover -v
 python -B panel.py
 ```
 
-Click **Refresh quota (刷新额度)**. If Codex is missing, add the directory containing `codex.exe` to PATH or put its absolute path in `codex.path` in the project root. AI Relay finds Antigravity CLI in its default installation directory or on PATH. Run `agy models` to check availability of `gemini-4-neon-high`, the model used by the adapter.
+Click **Refresh quota (刷新额度)**. If a CLI is not on `PATH`, point `AI_RELAY_CODEX_BIN` or `AI_RELAY_AGY_BIN` to the executable (or save the `codex.exe` path in `codex.path` in the project root). Run `agy models` to check available models: the adapter defaults to `gemini-4-neon-high`, and you can override it via `AI_RELAY_GEMINI_MODEL` (for example `gemini-4-hydrogen`) or per task with `"gemini_model"` in `TASK.json`.
 
 ## Two ways to hand off work
 
 ### Managed tasks
 
-1. Open **New task (新建任务)** and click **Load example (填入示例)**, or enter a goal, steps, and output filename. You can attach UTF-8 text or code files.
+1. Open **New task (新建任务)** and click **Load example (填入示例)**, enter steps manually, or click **Import JSON task (导入 JSON 任务)** to load a multi-file pipeline such as [`examples/kinetics_pipeline.json`](examples/kinetics_pipeline.json). You can attach UTF-8 text or code files.
 2. Under **Required in final output (最终必须包含)**, enter terms to check, separated by `|`. Confirm that both providers may process the selected text and click **Start (开始托管)**.
 3. Track progress under **Tasks and results (任务与结果)**. Click **View results (查看结果)** to open the output folder. Review the files before merging them into your project.
 
-Each step produces a complete new version of one file. AI Relay saves a snapshot after validation and passes the latest accepted version to the next worker. It checks for nonempty content, required terms, optional exact matches, and Python or JSON syntax. Generated code is never executed. The roughly 64 KB request limit includes the task, inputs, history summaries, and JSON overhead.
+Each step produces a complete new version of one file. AI Relay saves a snapshot after validation and passes the latest accepted version to the next worker. It supports `min_chars`, `contains`, `not_contains` (e.g., blocking `TODO`), multiline `regex`, optional `exact` matches, and automatic Python or JSON syntax validation. Generated code is never executed. The default 64 KB payload limit can be raised up to 256 KB via `max_bytes` in `TASK.json`.
 
 AI Relay checks quota between steps. By default, it switches when the current provider has 10% or less remaining and the other provider is above that threshold. If quota runs out mid-step, the other provider can retry the unfinished step. If both are exhausted, the worker waits and checks again. Each task allows up to four handoffs. Temporary HTTP 429 errors get limited retries. Sign-in issues, approval requests, and timeouts pause the task.
 
@@ -68,9 +68,14 @@ To start the monitor at sign-in and receive Antigravity Stop events, keep the pr
 
 ```powershell
 python -B setup_desktop.py
+python -B setup_desktop.py --status
 ```
 
-The setup script preserves other settings and stops if a registration already exists. To remove the integration, delete the `ai-relay-desktop` entry from `~/.gemini/config/hooks.json` and the `AI Relay Desktop Monitor.lnk` shortcut from the Windows Startup folder.
+The setup script preserves other settings and stops if a registration already exists. To remove both the `ai-relay-desktop` entry from `~/.gemini/config/hooks.json` and the `AI Relay Desktop Monitor.lnk` shortcut cleanly, run:
+
+```powershell
+python -B setup_desktop.py --uninstall
+```
 
 Task and chat records under `%LOCALAPPDATA%\AI-Relay` contain plaintext inputs and replies. Share only material both providers may process. Automatic screening catches some common secret formats.
 
@@ -96,7 +101,7 @@ Save this JSON as `task.json`. Submission authorizes both providers to process t
 }
 ```
 
-Run `python -B worker.py submit task.json` and check `STATE.json` and `result/number.txt` in the returned directory. The expected result is `30`.
+Run `python -B worker.py submit task.json` and check `STATE.json` and `result/number.txt` in the returned directory (expected result: `30`). Additional CLI subcommands include `python -B worker.py probe`, `python -B worker.py list`, `python -B worker.py pause <id>`, `python -B worker.py resume <id>`, and the 6-step example `python -B worker.py submit examples/kinetics_pipeline.json`.
 
 </details>
 

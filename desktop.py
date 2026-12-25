@@ -48,6 +48,30 @@ def rpc_call(fn):
         return codex_probe(cwd, fn)
 
 
+def _gemini_preview(path):
+    """Extract a local UI preview title from the first explicit user message."""
+    fallback = "Antigravity · " + time.strftime(
+        "%m-%d %H:%M", time.localtime(path.stat().st_mtime)
+    )
+    try:
+        with path.open("rb") as f:
+            head = f.read(32768)
+        for line in head.splitlines():
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if row.get("type") == "USER_INPUT" and row.get("source") == "USER_EXPLICIT":
+                text = " ".join(str(row.get("content", "")).split()).strip()
+                if text:
+                    return text[:42] + ("…" if len(text) > 42 else "")
+    except OSError:
+        pass
+    return fallback
+
+
 def list_chats():
     def read(rpc):
         data = rpc("thread/list", {"limit": 50}, 2)["data"]
@@ -71,17 +95,7 @@ def list_chats():
         for p in sorted(
             paths, key=lambda p: transcript(p.name).stat().st_mtime, reverse=True
         )[:50]:
-            chats.append(
-                (
-                    "gemini",
-                    p.name,
-                    "Antigravity · "
-                    + time.strftime(
-                        "%m-%d %H:%M",
-                        time.localtime(transcript(p.name).stat().st_mtime),
-                    ),
-                )
-            )
+            chats.append(("gemini", p.name, _gemini_preview(transcript(p.name))))
     return chats
 
 
@@ -123,7 +137,18 @@ def gemini_snapshot(ident, folder):
         if f.tell():
             f.readline()
         raw = f.read()
-    rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
+    lines = [line for line in raw.splitlines() if line.strip()]
+    rows = []
+    for idx, line in enumerate(lines):
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            # Tolerate a partially flushed trailing JSONL line during active writes.
+            if idx == len(lines) - 1 and rows:
+                break
+            raise Fault("transcript")
+        if isinstance(obj, dict):
+            rows.append(obj)
     if not rows:
         raise Fault("empty")
     messages = []
@@ -240,10 +265,18 @@ def continuation_prompt(folder, turn, messages):
     checkpoint = folder / "checkpoint.json"
     if not checkpoint.is_file():
         return prompt
-    data = load(checkpoint)
+    try:
+        data = load(checkpoint)
+    except ValueError:
+        raise Fault("checkpoint")
+    if not isinstance(data, dict):
+        raise Fault("checkpoint")
     if data.get("turn") != turn:
         return prompt
-    note = check(data["note"])
+    raw_note = data.get("note")
+    if not isinstance(raw_note, str):
+        raise Fault("checkpoint")
+    note = check(raw_note)
     if len(note.encode()) > 4096:
         raise Fault("size")
     return check(prompt + "\nCurrent task checkpoint. Continue from this point and return the requested text.\n" + note)

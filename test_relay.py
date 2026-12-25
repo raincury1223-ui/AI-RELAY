@@ -1,12 +1,28 @@
 import json
+import os
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
+import engines
 from guard import Job, run
-from relay import Fault, Relay, check, create, exclusive, filename, health, load, write
+from relay import (
+    Fault,
+    Relay,
+    accept,
+    check,
+    create,
+    default_home,
+    exclusive,
+    filename,
+    health,
+    load,
+    validate,
+    write,
+)
 
 
 def task():
@@ -165,6 +181,9 @@ class Tests(unittest.TestCase):
             "sk-test-1234567890",
             "API_KEY=123456",
             "-----BEGIN PRIVATE KEY-----",
+            "C:\\Users\\alice\\secret.txt",
+            "/Users/alice/notes.md",
+            "/home/bob/data.csv",
         ):
             with self.assertRaises(Fault):
                 check(text)
@@ -245,6 +264,50 @@ class Tests(unittest.TestCase):
         s = self.go()
         write(self.root / "snapshots" / s["accepted"][0]["id"] / "content.txt", "42")
         self.assertEqual(self.go(True)["reason"], "snapshot")
+
+    def test_extended_validators_max_bytes_and_model(self):
+        step = {
+            "file": "out.py",
+            "contains": ["def solve"],
+            "not_contains": ["TODO", "NotImplementedError"],
+            "regex": [r"^def solve\("],
+        }
+        accept(step, "def solve(x):\n    return x + 1\n")
+        with self.assertRaisesRegex(Fault, "validation"):
+            accept(step, "def solve(x):\n    # TODO\n    return x\n")
+        with self.assertRaisesRegex(Fault, "validation"):
+            accept(step, "x = 1\n# def solve\n")
+        with self.assertRaisesRegex(Fault, "test"):
+            validate(
+                dict(
+                    task(),
+                    steps=[dict(file="value.txt", instruction="x", regex=["[unclosed"])],
+                )
+            )
+        validate(dict(task(), max_bytes=128000, gemini_model="gemini-4-hydrogen"))
+        with self.assertRaisesRegex(Fault, "limits"):
+            validate(dict(task(), max_bytes=512))
+        with self.assertRaisesRegex(Fault, "task"):
+            validate(dict(task(), gemini_model="bad model/name"))
+
+    def test_env_overrides_and_invalid_probe_json(self):
+        fake_bin = self.base / "fake_codex"
+        fake_bin.write_text("stub", encoding="utf-8")
+        with mock.patch.dict(
+            os.environ,
+            {
+                "AI_RELAY_HOME": str(self.base / "custom_home"),
+                "AI_RELAY_CODEX_BIN": str(fake_bin),
+                "AI_RELAY_GEMINI_MODEL": "gemini-4-hydrogen",
+            },
+        ):
+            self.assertEqual(default_home(), self.base / "custom_home")
+            self.assertEqual(engines.binary("codex"), str(fake_bin))
+            self.assertEqual(engines.Engines().model, "gemini-4-hydrogen")
+        with mock.patch("engines.run", return_value=(0, "not-json", "")), mock.patch(
+            "engines.binary", return_value="agy"
+        ):
+            self.assertEqual(engines.Engines().probe("gemini", self.base), [])
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
-"""Opt-in registration for the Windows monitor and Antigravity Stop hook."""
+"""Opt-in registration/unregistration for the Windows monitor and Antigravity Stop hook."""
+import argparse
 import json
 import os
 import subprocess
@@ -47,14 +48,67 @@ def register(config, shortcut, script):
             raise
 
 
-if __name__ == "__main__":
+def status(config, shortcut):
+    hook_active = False
+    if config.exists():
+        try:
+            hooks = json.loads(config.read_bytes().decode("utf-8-sig"))
+            hook_active = isinstance(hooks, dict) and "ai-relay-desktop" in hooks
+        except ValueError:
+            hook_active = False
+    return {"hook_registered": hook_active, "startup_shortcut": shortcut.exists()}
+
+
+def unregister(config, shortcut):
+    removed_hook = False
+    if config.exists():
+        original = config.read_bytes()
+        hooks = json.loads(original.decode("utf-8-sig"))
+        if not isinstance(hooks, dict):
+            raise SystemExit("Unsupported hooks.json structure. No changes made.")
+        if "ai-relay-desktop" in hooks:
+            hooks.pop("ai-relay-desktop")
+            write(config, json.dumps(hooks, indent=2, ensure_ascii=False))
+            removed_hook = True
+    removed_shortcut = False
+    if shortcut.exists():
+        shortcut.unlink()
+        removed_shortcut = True
+    return {"removed_hook": removed_hook, "removed_shortcut": removed_shortcut}
+
+
+def _startup_folder():
     startup = subprocess.check_output(
-        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-         "[Console]::OutputEncoding = [Text.Encoding]::UTF8\n[Environment]::GetFolderPath('Startup')"],
-        encoding="utf-8").strip()
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::OutputEncoding = [Text.Encoding]::UTF8\n[Environment]::GetFolderPath('Startup')",
+        ],
+        encoding="utf-8",
+    ).strip()
     if not startup:
         raise SystemExit("Cannot locate Windows Startup folder.")
-    register(Path.home() / ".gemini/config/hooks.json",
-             Path(startup) / "AI Relay Desktop Monitor.lnk",
-             Path(__file__).resolve().with_name("desktop.py"))
-    print("Installed the Stop hook and Windows startup shortcut.")
+    return Path(startup)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description="Manage AI Relay desktop hook & startup integration")
+    group = ap.add_mutually_exclusive_group()
+    group.add_argument("--status", action="store_true", help="Check current registration state")
+    group.add_argument("--uninstall", action="store_true", help="Remove Stop hook and startup shortcut")
+    args = ap.parse_args()
+
+    cfg = Path.home() / ".gemini/config/hooks.json"
+    lnk = _startup_folder() / "AI Relay Desktop Monitor.lnk"
+    script = Path(__file__).resolve().with_name("desktop.py")
+
+    if args.status:
+        print(json.dumps(status(cfg, lnk), ensure_ascii=False, indent=2))
+    elif args.uninstall:
+        res = unregister(cfg, lnk)
+        print("Uninstalled desktop integration:", json.dumps(res, ensure_ascii=False))
+    else:
+        register(cfg, lnk, script)
+        print("Installed the Stop hook and Windows startup shortcut.")

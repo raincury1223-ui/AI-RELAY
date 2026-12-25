@@ -1,3 +1,4 @@
+import os
 import subprocess
 import sys
 import threading
@@ -10,14 +11,21 @@ from relay import load
 
 
 def start_monitor():
+    tail = ["-B", str(Path(d.__file__).resolve()), "monitor"]
+    if os.name == "nt":
+        exe = Path(sys.executable).with_name("pythonw.exe")
+        if not exe.is_file():
+            exe = Path(sys.executable)
+        return subprocess.Popen(
+            [str(exe)] + tail,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
     return subprocess.Popen(
-        [
-            str(Path(sys.executable).with_name("pythonw.exe")),
-            "-B",
-            str(Path(d.__file__).resolve()),
-            "monitor",
-        ],
-        creationflags=subprocess.CREATE_NO_WINDOW,
+        [sys.executable] + tail,
+        start_new_session=True,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -48,6 +56,14 @@ class Chats:
         tk.Button(
             bar, text="刷新列表", command=self.refresh, padx=10, pady=5, relief="flat"
         ).pack(side="right", padx=8)
+        tk.Button(
+            bar,
+            text="复制续答",
+            command=self.copy_answer,
+            padx=10,
+            pady=5,
+            relief="flat",
+        ).pack(side="right")
         tk.Label(
             bar,
             text="按会话授权  ·  仅发送最近的用户与助手文字",
@@ -227,6 +243,14 @@ class Chats:
                 self.answer.delete("1.0", "end")
                 self.answer.insert("1.0", answer)
                 self.answer.config(state="disabled")
+
+    def copy_answer(self):
+        text = self.answer.get("1.0", "end-1c").strip()
+        if not text:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.status.set("已将续答内容复制到剪贴板。")
 
     def tick(self):
         self.update()

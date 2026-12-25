@@ -1,0 +1,56 @@
+{
+  "first": "gemini",
+  "policy": "local_only",
+  "threshold": 0.1,
+  "max_handoffs": 4,
+  "max_bytes": 128000,
+  "goal": "分 6 步构建 Python 3.9 纯标准库催化动力学分析工具包 kinetics_kit.py、配套单元测试 test_kinetics.py 与中文技术手册 REPORT.md",
+  "inputs": {
+    "sample_data.json": "{\n  \"arrhenius\": {\n    \"temps_k\": [300.0, 320.0, 340.0, 360.0, 380.0],\n    \"rates\": [0.00125, 0.00482, 0.0159, 0.0461, 0.121]\n  },\n  \"tafel\": {\n    \"overpotentials_v\": [0.08, 0.11, 0.14, 0.17, 0.20],\n    \"current_densities_ma_cm2\": [0.52, 1.64, 5.18, 16.3, 51.5]\n  }\n}\n"
+  },
+  "steps": [
+    {
+      "file": "kinetics_kit.py",
+      "min_chars": 600,
+      "contains": ["R_GAS", "def fit_arrhenius", "ea_kj_mol", "r_squared"],
+      "not_contains": ["TODO", "NotImplementedError"],
+      "regex": ["^def fit_arrhenius\\("],
+      "instruction": "Create Python 3.9 standard-library-only module kinetics_kit.py. Define R_GAS = 8.314462618 and FARADAY = 96485.33212. Implement fit_arrhenius(temps_k, rates) performing OLS linear regression of ln(k) vs 1/T and returning a dict with keys ea_kj_mol, a_factor, slope, intercept, r_squared, residuals. Raise ValueError on invalid inputs."
+    },
+    {
+      "file": "kinetics_kit.py",
+      "min_chars": 1100,
+      "contains": ["def fit_arrhenius", "def fit_tafel", "tafel_slope_mv_dec", "exchange_current_ma_cm2"],
+      "not_contains": ["TODO", "NotImplementedError"],
+      "regex": ["^def fit_tafel\\("],
+      "instruction": "Preserve all existing code in kinetics_kit.py and add fit_tafel(overpotentials_v, current_densities_ma_cm2) fitting overpotential (V) vs log10(current_density) and returning tafel_slope_mv_dec, exchange_current_ma_cm2, intercept_v, r_squared. Raise ValueError on invalid or degenerate inputs."
+    },
+    {
+      "file": "kinetics_kit.py",
+      "min_chars": 1700,
+      "contains": ["def fit_arrhenius", "def fit_tafel", "def langmuir_hinshelwood_rate", "def propagate_arrhenius_ci"],
+      "not_contains": ["TODO", "NotImplementedError"],
+      "instruction": "Preserve all existing code in kinetics_kit.py and add langmuir_hinshelwood_rate(k_rxn, k_ads, pressure) plus deterministic seeded pair-bootstrap propagate_arrhenius_ci(temps_k, rates, n_resamples=200, seed=42) returning ea_kj_mol_mean, ci_low, ci_high, n_valid."
+    },
+    {
+      "file": "kinetics_kit.py",
+      "min_chars": 2100,
+      "contains": ["def fit_arrhenius", "def fit_tafel", "def langmuir_hinshelwood_rate", "def propagate_arrhenius_ci", "def analyze_dataset", "__main__"],
+      "not_contains": ["TODO", "NotImplementedError"],
+      "instruction": "Preserve all existing functions in kinetics_kit.py, add analyze_dataset(payload) matching sample_data.json, and add a minimal CLI block reading a JSON file path from sys.argv[1]."
+    },
+    {
+      "file": "test_kinetics.py",
+      "min_chars": 1200,
+      "contains": ["import unittest", "import kinetics_kit", "fit_arrhenius", "fit_tafel", "langmuir_hinshelwood_rate", "propagate_arrhenius_ci", "analyze_dataset"],
+      "not_contains": ["TODO"],
+      "instruction": "Create a self-contained Python 3.9 unittest suite in test_kinetics.py verifying exact synthetic Arrhenius and Tafel recovery, Langmuir-Hinshelwood limits, deterministic bootstrap CI, ValueError handling, and analyze_dataset on sample_data.json values."
+    },
+    {
+      "file": "REPORT.md",
+      "min_chars": 400,
+      "contains": ["Arrhenius", "Tafel", "Langmuir-Hinshelwood", "kJ/mol", "mV/dec", "kinetics_kit.py", "test_kinetics.py"],
+      "instruction": "Write a concise Chinese technical manual in REPORT.md documenting equations, units, all 5 public APIs, assumptions/limitations, and test commands. Do not include any local user paths."
+    }
+  ]
+}
