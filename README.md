@@ -1,51 +1,87 @@
 # AI Relay
 
-Windows 上的 Codex 与 Gemini 双向任务接力工具。通过本地调度器和两端官方 CLI 在额度不足时续接任务。Python 标准库实现，带中文桌面面板和系统托盘。
+[English](README.en.md) · [MIT 许可证](LICENSE) · [快速开始](#快速开始) · [桌面截图](#桌面截图)
 
-## 两种使用方式
+**在 Windows 上，让 Codex 和 Gemini 接着完成同一个任务。** AI Relay 使用两端的官方 CLI，在本机保存进度。你可以把一份文档拆成几步交给它处理，也可以只为某条桌面对话开启自动续答。
 
-| 功能 | 托管任务 | 桌面聊天 |
-|---|---|---|
-| 启用 | 在「新建任务」中提交步骤和输入文件 | 在「桌面聊天」中选择会话，单独授权 |
-| 接力时机 | 步骤间剩余比例达到预警线，或执行中确认额度耗尽 | 当前回合因订阅额度耗尽失败，源端额度查询也确认耗尽 |
-| 交接内容 | 已验收的文件内容和步骤摘要 | 最近最多 8 条文字消息，合计最多 24 KB |
-| 查看结果 | 「任务与结果」中的输出目录 | 选中原会话，查看续答与接手会话编号 |
+假设 Codex 已经写好一份复习提纲，但剩余额度不足。Gemini 可以读取上一步通过检查的提纲，补上例子，再把结果保存到独立目录。你可以在面板里看到每次换手的时间和执行者。
 
-接手方会新建会话。Gemini 结果保存在 Antigravity CLI 历史中，Codex 结果保存在 Codex 历史中。两端的文字续答都能在 AI Relay 查看。桌面聊天模式不执行项目操作，也不传递附件或工具日志。
+## 桌面截图
+
+以下是 Windows 桌面程序的实际截图。任务、会话编号、回复和额度均为演示数据。
+
+**新建任务** · 每行写一个步骤，指定首选模型和输出文件。这个示例要求最终内容包含 `GPa`。
+
+![新建任务页，展示两个写作步骤和最终内容检查](docs/images/new-task.jpg)
+
+<details>
+<summary>查看任务记录和桌面聊天开关</summary>
+
+**任务与结果** · 选中的任务完成了两步，Codex 与 Gemini 之间换手一次。
+
+![任务列表及从 Codex 切换到 Gemini 的执行记录](docs/images/task-history.jpg)
+
+**桌面聊天** · 单独开启或关闭每条会话的接力。选中原会话可查看接手方的回复和新会话编号。
+
+![桌面聊天页，显示自动接力状态和 Gemini 的续答](docs/images/desktop-chat.jpg)
+
+</details>
 
 ## 快速开始
 
-1. 在 Windows 上安装 Python 3.9 或更新版本，包含 Tkinter。安装并登录 [Codex CLI](https://learn.chatgpt.com/docs/cli) 和 [Antigravity CLI](https://antigravity.google/docs/getting-started/?app=antigravity&tab=cli)。使用订阅登录。开发环境为 Python 3.9、Codex CLI 0.180.0-alpha.5 系列与 agy 1.6.3。
-2. 下载源代码并解压。在项目根目录用 PowerShell 执行以下命令。
+准备 Windows、带 Tkinter 的 Python 3.9 或更新版本，以及已通过订阅账号登录的 [Codex CLI](https://learn.chatgpt.com/docs/cli) 和 [Antigravity CLI](https://antigravity.google/docs/getting-started/?app=antigravity&tab=cli)。程序只使用 Python 标准库。已测试的环境为 Python 3.9、Codex CLI 0.180.0-alpha.5 系列和 agy 1.6.3。
 
-   ```powershell
-   python -B -m unittest discover -v
-   python -B panel.py
-   ```
+在 PowerShell 中运行以下命令。也可以下载仓库 ZIP，解压后从项目根目录执行最后两行。
 
-3. 点击「刷新额度」检查连接。Codex 需在 PATH 中，或在项目目录的 `codex.path` 写入可执行文件的绝对路径。Antigravity CLI 使用默认安装路径或 PATH。可用 `agy models` 确认当前适配器使用的 `gemini-4-neon-high`。
-4. 在「新建任务」中点击「填入示例」，确认共享范围后开始托管。要接力桌面聊天，请选择要监听的会话并开启开关。关闭面板后，后台进程继续工作。
+```powershell
+git clone https://github.com/raincury1223-ui/AI-RELAY.git
+Set-Location AI-RELAY
+python -B -m unittest discover -v
+python -B panel.py
+```
 
-## 后台与 Antigravity 集成
+点击 **刷新额度**。如果找不到 Codex，请把 `codex.exe` 所在目录加入 PATH，或将其完整路径写入项目根目录的 `codex.path`。Antigravity CLI 可从默认安装目录或 PATH 启动。用 `agy models` 确认账号可用的模型，当前适配器使用 `gemini-4-neon-high`。
 
-桌面监听在启用会话时启动。重新登录 Windows 后可用 `pythonw -B desktop.py monitor` 恢复监听。没有启用的会话时会自动退出。要安装登录启动快捷方式和 Antigravity Stop 事件处理器，可在固定目录运行以下命令。脚本会保留已有配置并拒绝覆盖同名条目。
+## 两种接力方式
+
+### 托管任务
+
+1. 打开 **新建任务**，点击 **填入示例**，或填写目标、步骤和输出文件名。输入文件可选，支持 UTF-8 文本和代码。
+2. 在 **最终必须包含** 中填写要核对的词语，多项用 `|` 分隔。确认允许两端处理这些文本后，点击 **开始托管**。
+3. 在 **任务与结果** 中查看进度。点击 **查看结果** 打开产物目录，审阅后自行合入原项目。
+
+每步给出一个文件的完整新版本。调度器保存通过检查的快照，接手方从最近的有效版本继续。程序检查非空、指定内容和可选的精确匹配，并对 Python 和 JSON 做语法检查。程序不会运行生成的代码。单次请求约 64 KB，包含任务、输入、历史摘要和 JSON 开销。
+
+步骤之间会检查可用额度。默认情况下，当前端剩余比例降至 10% 或以下且另一端高于预警线时换手。若执行中明确耗尽，另一端可重跑未完成的步骤。两端都耗尽时等待复查。每项任务最多换手 4 次。普通 429 会有限重试，登录、审批或超时问题会暂停任务。
+
+### 桌面聊天
+
+在 **桌面聊天** 中选择一条会话，点击 **开启自动接力** 并确认共享范围。开关默认关闭。只有新回合因订阅额度耗尽而失败、源端查询确认耗尽且目标端仍有额度时，才会派单。
+
+接力最多发送最近 8 条用户和助手文字，合计最多 24 KB。附件、工具日志和项目文件不在交接范围内。接手方新建独立会话，原窗口不会插入回复。Codex 结果保存在 Codex 历史中，Gemini 结果保存在 Antigravity CLI 历史中，均可从面板查看。
+
+## 后台运行与隐私
+
+关闭面板后，后台任务和已开启的监听仍可运行。重新登录 Windows 后可运行 `pythonw -B desktop.py monitor` 恢复监听。没有启用的会话时，监听进程会退出。
+
+需要登录时自动启动监听和接收 Antigravity 的 Stop 事件时，在固定位置的项目目录运行以下命令。
 
 ```powershell
 python -B setup_desktop.py
 ```
 
-安装后保持源码目录位置固定。Antigravity 通过用户级 `~/.gemini/config/hooks.json` 传递停止事件。处理器只为已启用的会话保存匹配的状态。退出监听可关闭所有会话开关。移除集成时删除该文件中的 `ai-relay-desktop` 条目及 Windows 启动目录的 `AI Relay Desktop Monitor.lnk`。
+脚本会保留其他配置，遇到同名条目会停止。移除集成时，删除 `~/.gemini/config/hooks.json` 中的 `ai-relay-desktop` 条目及 Windows 启动目录中的 `AI Relay Desktop Monitor.lnk`。
 
-## 数据与限制
+任务和会话记录保存在 `%LOCALAPPDATA%\AI-Relay`，其中包含明文输入与答复。只提交允许两家服务处理的内容。自动筛查只能识别部分常见的敏感信息。
 
-- 任务和会话记录保存在 `%LOCALAPPDATA%\AI-Relay`。本地记录含明文输入和答复。开启接力前确认这些内容可以交给两家服务。敏感信息筛查只能识别部分常见格式。
-- 托管模式支持 UTF-8 文本和代码。每步返回目标文件完整内容，本地检查非空、指定文本、可选的精确匹配及 Python 或 JSON 语法。约 64 KB 的请求上限包含上下文和 JSON 开销。原件由用户自行合入。
-- 默认预警线为 10%，单个托管任务最多换手 4 次。普通 429 采用有限重试。桌面模式依赖客户端保存的失败状态和额度字段，缺失或无法识别时可能无法触发。
-- 测试使用模拟限额信号与真实模型调用。真实订阅耗尽的桌面自动触发仍待验证。运行 `live_check.py` 或 `desktop_check.py` 会消耗订阅额度并创建测试会话。常规单元测试可离线运行。
+## 测试与命令行
 
-## 命令行示例
+离线测试覆盖额度识别、重复派单、检查点恢复和 Windows 子进程管理。双向接力测试使用真实模型调用和模拟限额信号。真实订阅耗尽时的桌面自动触发仍待验证。运行 `live_check.py` 或 `desktop_check.py` 会消耗额度并创建测试会话。
 
-将以下 JSON 保存到本地 `task.json`。提交即允许两端处理这些文本。
+<details>
+<summary>用命令行提交一个两步计算任务</summary>
+
+将以下 JSON 保存为 `task.json`。提交即允许两端处理这些文本。
 
 ```json
 {
@@ -60,6 +96,10 @@ python -B setup_desktop.py
 }
 ```
 
-运行 `python -B worker.py submit task.json`，查看返回目录下的 `STATE.json` 和 `result`。
+运行 `python -B worker.py submit task.json`，在返回的目录中查看 `STATE.json` 和 `result/number.txt`。预期结果为 `30`。
+
+</details>
 
 [Codex App Server](https://learn.chatgpt.com/docs/app-server) · [Antigravity Hooks](https://antigravity.google/docs/hooks/) · [Antigravity 额度](https://antigravity.google/docs/cli/commands/usage/)
+
+本项目采用 [MIT 许可证](LICENSE)。

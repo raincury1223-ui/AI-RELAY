@@ -1,0 +1,105 @@
+# AI Relay
+
+[简体中文](README.md) · [MIT License](LICENSE) · [Quick start](#quick-start) · [Desktop screenshots](#desktop-screenshots)
+
+**Continue a task across Codex and Gemini on Windows.** AI Relay uses the official CLIs and saves progress locally. You can split a document into steps or enable automatic continuation for a single desktop chat.
+
+Suppose Codex drafts a study guide and runs low on quota. Gemini can pick up the last checked draft, add examples, and save the result in a separate folder. The dashboard shows who handled each step and when the handoff occurred.
+
+## Desktop screenshots
+
+These screenshots show the Windows application. Task names, conversation IDs, replies, and quota figures are demo data. The interface is in Chinese.
+
+**New task (新建任务)** · Enter one step per line, choose a starting model, and name the output file. This example checks that the final text includes `GPa`.
+
+![New task with two writing steps and a required term](docs/images/new-task.jpg)
+
+<details>
+<summary>View task history and the desktop chat switch</summary>
+
+**Tasks and results (任务与结果)** · The selected task completed two steps with one handoff from Codex to Gemini.
+
+![Task list and execution log showing the handoff](docs/images/task-history.jpg)
+
+**Desktop chats (桌面聊天)** · Enable or disable automatic continuation for each chat. Select the original chat to see the reply and new conversation ID.
+
+![Desktop chat list with per-chat status and a Gemini reply](docs/images/desktop-chat.jpg)
+
+</details>
+
+## Quick start
+
+Use Windows, Python 3.9 or later with Tkinter, and subscription sign-ins for the [Codex CLI](https://learn.chatgpt.com/docs/cli) and [Antigravity CLI](https://antigravity.google/docs/getting-started/?app=antigravity&tab=cli). AI Relay uses only the Python standard library. The tested environment used Python 3.9, Codex CLI 0.180.0-alpha.5 series, and agy 1.6.3.
+
+Run these commands in PowerShell. If you downloaded the repository ZIP, extract it and run the last two commands from the project root.
+
+```powershell
+git clone https://github.com/raincury1223-ui/AI-RELAY.git
+Set-Location AI-RELAY
+python -B -m unittest discover -v
+python -B panel.py
+```
+
+Click **Refresh quota (刷新额度)**. If Codex is missing, add the directory containing `codex.exe` to PATH or put its absolute path in `codex.path` in the project root. AI Relay finds Antigravity CLI in its default installation directory or on PATH. Run `agy models` to check availability of `gemini-4-neon-high`, the model used by the adapter.
+
+## Two ways to hand off work
+
+### Managed tasks
+
+1. Open **New task (新建任务)** and click **Load example (填入示例)**, or enter a goal, steps, and output filename. You can attach UTF-8 text or code files.
+2. Under **Required in final output (最终必须包含)**, enter terms to check, separated by `|`. Confirm that both providers may process the selected text and click **Start (开始托管)**.
+3. Track progress under **Tasks and results (任务与结果)**. Click **View results (查看结果)** to open the output folder. Review the files before merging them into your project.
+
+Each step produces a complete new version of one file. AI Relay saves a snapshot after validation and passes the latest accepted version to the next worker. It checks for nonempty content, required terms, optional exact matches, and Python or JSON syntax. Generated code is never executed. The roughly 64 KB request limit includes the task, inputs, history summaries, and JSON overhead.
+
+AI Relay checks quota between steps. By default, it switches when the current provider has 10% or less remaining and the other provider is above that threshold. If quota runs out mid-step, the other provider can retry the unfinished step. If both are exhausted, the worker waits and checks again. Each task allows up to four handoffs. Temporary HTTP 429 errors get limited retries. Sign-in issues, approval requests, and timeouts pause the task.
+
+### Desktop chats
+
+In **Desktop chats (桌面聊天)**, select a conversation, click **Enable automatic handoff (开启自动接力)**, and confirm what you want to share. The switch is off by default. A new turn must fail due to subscription exhaustion, the quota check must confirm exhaustion, and the other provider must have quota available.
+
+AI Relay sends up to eight recent user and assistant text messages, with a combined limit of 24 KB. It excludes attachments, tool logs, and project files. The receiving provider starts a separate conversation. The original window stays unchanged. Codex replies appear in Codex history and Gemini replies in Antigravity CLI history. Both are available in the dashboard.
+
+## Background operation and privacy
+
+Closing the dashboard leaves submitted jobs and enabled monitors running. After signing back into Windows, run `pythonw -B desktop.py monitor` to resume monitoring. The monitor exits when no chat is enabled.
+
+To start the monitor at sign-in and receive Antigravity Stop events, keep the project in a fixed location and run the following command.
+
+```powershell
+python -B setup_desktop.py
+```
+
+The setup script preserves other settings and stops if a registration already exists. To remove the integration, delete the `ai-relay-desktop` entry from `~/.gemini/config/hooks.json` and the `AI Relay Desktop Monitor.lnk` shortcut from the Windows Startup folder.
+
+Task and chat records under `%LOCALAPPDATA%\AI-Relay` contain plaintext inputs and replies. Share only material both providers may process. Automatic screening catches some common secret formats.
+
+## Testing and command line
+
+Offline tests cover quota detection, duplicate dispatches, checkpoint recovery, and Windows process management. Bidirectional tests used real model calls with simulated quota signals. Automatic desktop handoff after actual subscription exhaustion remains unverified. Running `live_check.py` or `desktop_check.py` uses quota and creates test conversations.
+
+<details>
+<summary>Submit a two-step calculation from the command line</summary>
+
+Save this JSON as `task.json`. Submission authorizes both providers to process the text.
+
+```json
+{
+  "first": "codex",
+  "policy": "local_only",
+  "goal": "Calculate in steps and return only the number.",
+  "inputs": {"start.txt": "12"},
+  "steps": [
+    {"file": "number.txt", "instruction": "Add 3 to the number in start.txt.", "exact": "15"},
+    {"file": "number.txt", "instruction": "Double the number in number.txt.", "exact": "30"}
+  ]
+}
+```
+
+Run `python -B worker.py submit task.json` and check `STATE.json` and `result/number.txt` in the returned directory. The expected result is `30`.
+
+</details>
+
+[Codex App Server](https://learn.chatgpt.com/docs/app-server) · [Antigravity hooks](https://antigravity.google/docs/hooks/) · [Antigravity quotas](https://antigravity.google/docs/cli/commands/usage/)
+
+Released under the [MIT License](LICENSE).
