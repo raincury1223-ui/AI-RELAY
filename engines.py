@@ -1,0 +1,278 @@
+"""CLI adapters. Provider credentials are handled only by their official clients."""
+
+import json
+import os
+import queue
+import re
+import shutil
+import threading
+import time
+from pathlib import Path
+
+from guard import Fault, Job, run
+
+ROOT = Path(__file__).resolve().parent
+AGY_SETTINGS = json.dumps(
+    {
+        "useG1Credits": False,
+        "modelProvider": "",
+        "allowNonWorkspaceAccess": False,
+        "permissions": {
+            "deny": [
+                x + "(*)"
+                for x in [
+                    "read_file",
+                    "write_file",
+                    "read_url",
+                    "execute_url",
+                    "download_url",
+                    "command",
+                    "mcp",
+                ]
+            ]
+        },
+    },
+    separators=(",", ":"),
+)
+
+
+def agy():
+    return [binary("gemini"), "--no-server", "--settings", AGY_SETTINGS]
+
+
+def agy_fault(text):
+    from agy_adapter import classify_error
+
+    if re.search(
+        "billing|payment|credit balance|spend(?:ing)? limit|budget exceeded", text, re.I
+    ):
+        return Fault("billing")
+    return Fault(classify_error(text))
+
+
+def binary(name):
+    if name == "gemini":
+        path = Path(os.environ["LOCALAPPDATA"]) / "agy/bin/agy.exe"
+        if path.is_file():
+            return str(path)
+    p = shutil.which("codex.exe" if name == "codex" else "agy.exe")
+    if not p and name == "codex":
+        saved = ROOT / "codex.path"
+        if (
+            saved.exists()
+            and Path(saved.read_text(encoding="utf-8-sig").strip()).is_file()
+        ):
+            return saved.read_text(encoding="utf-8-sig").strip()
+    if not p:
+        raise Fault("missing_" + name)
+    return p
+
+
+def codex_probe(cwd, action=None):
+    with Job([binary("codex"), "app-server"], cwd) as p:
+        q = queue.Queue()
+
+        def reader():
+            for line in p.stdout:
+                try:
+                    q.put(json.loads(line))
+                except ValueError:
+                    continue
+            q.put(None)
+
+        def drain():
+            for line in p.stderr:
+                pass
+
+        p.readers = [threading.Thread(target=fn, daemon=True) for fn in (reader, drain)]
+        for thread in p.readers:
+            thread.start()
+
+        def rpc(method, params, index=None):
+            msg = {"method": method, "params": params}
+            if index:
+                msg["id"] = index
+            p.stdin.write(json.dumps(msg).encode() + b"\n")
+            p.stdin.flush()
+            if not index:
+                return
+            deadline = time.monotonic() + 25
+            while True:
+                try:
+                    r = q.get(timeout=max(0, deadline - time.monotonic()))
+                except queue.Empty:
+                    raise Fault("timeout")
+                if not r:
+                    raise Fault("probe_exit")
+                if r.get("id") == index:
+                    if "error" in r:
+                        raise Fault("probe_failed")
+                    return r["result"]
+
+        rpc("initialize", {"clientInfo": {"name": "ai_relay", "version": "1.0"}}, 1)
+        rpc("initialized", {})
+        if action is not None:
+            return action(rpc)
+        a = rpc("account/read", {"refreshToken": False}, 2).get("account") or {}
+        if a.get("type") != "chatgpt":
+            raise Fault("auth")
+        r = rpc("account/rateLimits/read", {}, 3)
+        b = (
+            (r.get("rateLimitsByLimitId") or {}).get("codex")
+            or r.get("rateLimits")
+            or {}
+        )
+        if b.get("limitId") not in (None, "codex"):
+            return []
+        windows = []
+        for key in ("primary", "secondary"):
+            w = b.get(key) or {}
+            value = w.get("usedPercent")
+            if type(value) in (int, float) and 0 <= value <= 100:
+                windows.append(
+                    dict(
+                        window_minutes=w.get("windowDurationMins"),
+                        remaining_fraction=(100 - value) / 100,
+                        resets_at=w.get("resetsAt"),
+                        fetched_at=time.time(),
+                        status="ok",
+                    )
+                )
+        return windows
+
+
+def codex_step(prompt, cwd, timeout, conversation=False):
+    args = [
+        binary("codex"),
+        "exec",
+        "--ignore-user-config",
+        "--no-read-memories",
+        "--ephemeral",
+        "--no-subagents",
+        "--skip-git-repo-check",
+        "--sandbox",
+        "read-only",
+        "--web-search",
+        "disabled",
+        "--json",
+        "--effort",
+        "low",
+        "--disable",
+        "shell_tool",
+        "--disable",
+        "apps",
+        "--disable",
+        "plugins",
+        "--disable",
+        "unified_exec",
+        "--disable",
+        "view_image",
+        "--disable",
+        "image_generation",
+        "--enable",
+        "skip_host_skill_discovery",
+        "-",
+    ]
+    if conversation:
+        args.remove("--ephemeral")
+    code, out, err = run(args, cwd, prompt.encode(), timeout)
+    answer = None
+    thread_id = None
+    complete = False
+    errors = []
+    for line in out.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        item = event.get("item") or {}
+        typ = event.get("type")
+        if typ == "thread.started":
+            thread_id = event.get("thread_id")
+        if typ == "turn.completed":
+            complete = True
+        if typ in ("turn.failed", "error"):
+            errors.append(json.dumps(event))
+        if item.get("type") in (
+            "command_execution",
+            "mcp_tool_call",
+            "file_change",
+            "web_search",
+        ):
+            raise Fault("approval")
+        if item.get("type") == "agent_message" and typ == "item.completed":
+            answer = item.get("text")
+    if code or not answer:
+        e = " ".join(errors) + " " + err[-1800:]
+        if re.search(
+            r"usageLimitExceeded|hit your usage limit|reached your usage limit", e, re.I
+        ):
+            raise Fault("quota")
+        if re.search(r"authentication required|unauthorized|login required", e, re.I):
+            raise Fault("auth")
+        if re.search(r"\b(429|503|502|504)\b", e):
+            raise Fault("transient")
+        raise Fault("codex_failed")
+    if conversation:
+        if not complete or not thread_id:
+            raise Fault("incomplete")
+        return thread_id, answer
+    return answer
+
+
+class Engines:
+    def __init__(self, model="gemini-4-neon-high"):
+        self.model = model
+
+    def probe(self, name, cwd):
+        if name == "codex":
+            return codex_probe(cwd)
+        from agy_adapter import parse_usage
+
+        code, out, err = run(agy() + ["usage", "--json"], cwd, timeout=40)
+        if code:
+            raise agy_fault(err + " " + out)
+        return parse_usage(json.loads(out), self.model, time.time())
+
+    def run_step(self, name, prompt, cwd, timeout, conversation=False):
+        if name == "codex":
+            return codex_step(prompt, cwd, timeout, conversation)
+        from agy_adapter import parse_result
+
+        args = agy() + [
+            "--disable-slash-commands",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--print-timeout",
+            f"{max(5, timeout - 30)}s",
+        ]
+        if self.model:
+            args += ["--model", self.model]
+        body = (
+            json.dumps(
+                {"event": "user", "message": {"content": prompt}}, ensure_ascii=False
+            )
+            + "\n"
+        )
+        code, out, err = run(args, cwd, body.encode(), timeout)
+        if "print timeout" in err.lower():
+            raise Fault("timeout")
+        try:
+            events = [json.loads(line) for line in out.splitlines() if line.strip()]
+            results = [ev["result"] for ev in events if ev.get("event") == "result"]
+            if code or len(results) != 1 or results[0].get("error"):
+                failure = str(results[-1].get("error", "")) if results else ""
+                raise agy_fault(err + " " + failure)
+            answer = parse_result(results[0])
+            if conversation:
+                if any(
+                    "tool_call" in json.dumps(ev.get("step_update", {})).lower()
+                    for ev in events
+                ):
+                    raise Fault("approval")
+                return results[0]["conversation_id"], answer
+            return answer
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise Fault("gemini_failed")
