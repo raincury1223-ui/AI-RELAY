@@ -25,6 +25,12 @@ from relay import (
 )
 
 
+def environment(**overrides):
+    # patch.dict clears and restores the native environment on exit. On Windows
+    # that loses empty GIT_CONFIG_VALUE_* entries inherited by later Git calls.
+    return mock.patch.object(os, "environ", {**os.environ, **overrides})
+
+
 def fake_bearer():
     """Generate dummy credentials at test time, never exempt a test file from checks."""
     return "Bearer " + "abcdefghijk"
@@ -136,7 +142,7 @@ class Tests(unittest.TestCase):
             with self.assertRaises(Fault):
                 engines.Fallback(dict(url=url, model="m"))
         with (
-            mock.patch.dict(os.environ, {"AI_RELAY_FALLBACK_URL": ""}),
+            environment(AI_RELAY_FALLBACK_URL=""),
             self.assertRaisesRegex(Fault, "fallback_auth"),
         ):
             engines.Fallback(
@@ -204,7 +210,7 @@ class Tests(unittest.TestCase):
                         model="local",
                     )
                 )
-                with mock.patch.dict(os.environ, {"AI_RELAY_FALLBACK_KEY": "unused"}):
+                with environment(AI_RELAY_FALLBACK_KEY="unused"):
                     for prompt in ("draft", "correction"):
                         self.assertEqual(client.ask(prompt), "ok")
             finally:
@@ -451,7 +457,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(
             engines.default_codex_effort("plain text", effort="high"), "high"
         )
-        with mock.patch.dict(os.environ, {"AI_RELAY_CODEX_EFFORT": "high"}):
+        with environment(AI_RELAY_CODEX_EFFORT="high"):
             self.assertEqual(engines.default_codex_effort("plain text"), "high")
         captured = []
 
@@ -480,13 +486,10 @@ class Tests(unittest.TestCase):
     def test_env_overrides_and_invalid_probe_json(self):
         fake_bin = self.base / "fake_codex"
         fake_bin.write_text("stub", encoding="utf-8")
-        with mock.patch.dict(
-            os.environ,
-            {
-                "AI_RELAY_HOME": str(self.base / "custom_home"),
-                "AI_RELAY_CODEX_BIN": str(fake_bin),
-                "AI_RELAY_GEMINI_MODEL": "gemini-4-hydrogen",
-            },
+        with environment(
+            AI_RELAY_HOME=str(self.base / "custom_home"),
+            AI_RELAY_CODEX_BIN=str(fake_bin),
+            AI_RELAY_GEMINI_MODEL="gemini-4-hydrogen",
         ):
             self.assertEqual(default_home(), self.base / "custom_home")
             self.assertEqual(engines.binary("codex"), str(fake_bin))
