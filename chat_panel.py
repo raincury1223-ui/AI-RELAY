@@ -27,6 +27,8 @@ from ui import (
     row,
     table,
 )
+from workspace_panel import ERRORS as WORKSPACE_ERRORS
+from workspace_panel import WorkspaceWindow
 
 
 def start_monitor():
@@ -93,10 +95,9 @@ class Chats:
         self.switching = False
         self.next_check = 0
         self.next_list = 0
-        tools = heading(
-            tab, "桌面聊天", "仅在已授权的对话因订阅额度耗尽而中断时，交给另一端续答。"
-        )
-        self.reload = right(button(tools, "刷新列表", self.refresh), 0)
+        tools = heading(tab, "桌面聊天", "仅在已授权的对话因订阅额度耗尽而中断时接手。")
+        self.reload = right(button(tools, "刷新列表", self.refresh))
+        self.project = right(button(tools, "工作环境", self.workspace_dialog), 0)
         main = card(tab, expand=True)
         bar = row(main)
         left(label(bar, "查找会话", 14, INK, True))
@@ -236,6 +237,11 @@ class Chats:
         answer = ""
         self.resume.pack_forget()
         self.settings.config(state="normal" if key in self.records else "disabled")
+        self.project.config(
+            state="normal"
+            if key in self.records and self.records[key][2]
+            else "disabled"
+        )
         if key not in self.records:
             self.toggle.config(state="disabled", text="开启自动接力")
             self.status.set("选择会话查看接力状态和续答。")
@@ -252,6 +258,14 @@ class Chats:
             if flag and isinstance(profile, str) and profile in PROFILES:
                 text += "   ·   " + caption(profile).replace("   ", " ")
             target = state.get("target")
+            config = state.get("workspace")
+            if flag and config:
+                text += (
+                    "\n工作环境  ·  "
+                    + str(len(config["editable"]))
+                    + " 个可改文件  ·  "
+                    + ("unittest" if config["tests"] else "语法检查")
+                )
             if flag and (state.get("follow") or state.get("memory")):
                 text += "\n" + ("长期记忆已开启   " if state.get("memory") else "")
                 if state.get("follow"):
@@ -265,6 +279,7 @@ class Chats:
             reason = warning or state.get("reason")
             if reason and flag:
                 text += "  ·  " + {
+                    **WORKSPACE_ERRORS,
                     "dispatch_interrupted": "派单中断，请核对目标会话",
                     "handoff_limit": "已达到连续接力上限",
                     "linked": "接手会话已有独立监听",
@@ -320,6 +335,14 @@ class Chats:
             self.update()
             return
         self.settings_dialog()
+
+    def workspace_dialog(self):
+        selected = self.tree.selection()
+        if selected and selected[0] in self.records:
+            try:
+                return WorkspaceWindow(self, self.records[selected[0]])
+            except (OSError, Fault, ValueError) as exc:
+                self.panel.warn(exc)
 
     def settings_dialog(self):
         selected = self.tree.selection()

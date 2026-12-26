@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 
 import handoff_context as hc
+import workspace
 from engines import Engines, codex_probe
 from relay import HOME, Fault, check, encode, exclusive, health, load, sha, write
 
@@ -87,7 +88,7 @@ def _gemini_preview(path):
                 continue
             if row.get("type") == "USER_INPUT" and row.get("source") == "USER_EXPLICIT":
                 text = " ".join(gemini_user(row.get("content", "")).split()).strip()
-                if text.startswith(hc.INSTRUCTIONS[:45]):
+                if hc.generated(text):
                     return "AI Relay · 接手续答"
                 if text:
                     return text[:42] + ("…" if len(text) > 42 else "")
@@ -237,7 +238,7 @@ def gemini_snapshot(ident, folder, profile=hc.DEFAULT, window_mb=None):
     if not isinstance(latest_user, str) or not latest_user.strip():
         raise Fault("context")
     if TRUNCATION.search(latest_user) and not latest_user.lstrip().startswith(
-        hc.INSTRUCTIONS[:45]
+        (hc.INSTRUCTIONS[:45], hc.WORKSPACE_PREFIX)
     ):
         raise Fault("truncated")
     end = rows[-1]
@@ -402,10 +403,11 @@ def configure(
 
 def has_followup(messages):
     latest = next((text for role, text in reversed(messages) if role == "user"), "")
-    return bool(latest.strip()) and not latest.lstrip().startswith(hc.INSTRUCTIONS[:45])
+    return bool(latest.strip()) and not hc.generated(latest)
 
 
 def history(state, messages):
+    messages = hc.without_project(messages)
     if not (state.get("follow") and state.get("cursor")):
         return messages
     # Gemini can clip both the generated prompt and its answer in the local log.
@@ -441,6 +443,7 @@ def preview(source, ident, profile, pinned, *, memory=False, follow=False):
     state = {}
     if (folder / "enabled").exists() and (folder / "state.json").is_file():
         state = load(folder / "state.json")
+    owner = folder
     if follow and state.get("cursor"):
         source, ident = active_chat(state)
         folder = path_for(source, ident)
@@ -450,7 +453,9 @@ def preview(source, ident, profile, pinned, *, memory=False, follow=False):
         state.pop("carry", None)
     turn, _, messages = snapshot(source, ident, folder, profile)
     notes = hc.remember(state.get("notes", ""), messages, profile) if memory else ""
-    return hc.build(history(state, messages), profile, pinned, folder, turn, notes)
+    return workspace.prepare(
+        owner, state, history(state, messages), profile, pinned, folder, turn, notes
+    )[0]
 
 
 def recover(folder, state):
@@ -474,6 +479,9 @@ def recover(folder, state):
             and receipt.get("answer")
         ):
             check(receipt["answer"])
+            for field in ("workspace_last", "workspace_attempt"):
+                if field in receipt:
+                    state[field] = receipt[field]
             state.update(
                 status="done",
                 target=receipt["target"],
@@ -482,6 +490,8 @@ def recover(folder, state):
             )
             advance(state)
         elif valid and receipt.get("status") == "paused":
+            if "workspace_attempt" in receipt:
+                state["workspace_attempt"] = receipt["workspace_attempt"]
             state.update(
                 status="paused", reason=receipt.get("reason", "dispatch_interrupted")
             )
@@ -535,6 +545,14 @@ def context(messages, profile=hc.DEFAULT):
 
 def continuation_prompt(folder, turn, messages, profile=hc.DEFAULT, pinned=""):
     return hc.build(messages, profile, pinned, folder, turn).prompt
+
+
+def save_receipt(receipt, state):
+    local_only = {"pinned", "notes", "carry", "pending_carry", "workspace"}
+    write(
+        receipt,
+        encode({key: value for key, value in state.items() if key not in local_only}),
+    )
 
 
 def process(folder, engines=None, inspect=None, simulation=False):
@@ -616,8 +634,15 @@ def process(folder, engines=None, inspect=None, simulation=False):
                 if state.get("memory")
                 else ""
             )
-            bundle = hc.build(
-                history(state, current_messages), profile, pinned, current, turn, notes
+            bundle, live = workspace.prepare(
+                folder,
+                state,
+                history(state, current_messages),
+                profile,
+                pinned,
+                current,
+                turn,
+                notes,
             )
             prompt = bundle.prompt
             if not flag.exists() or flag.read_text() != token:
@@ -636,16 +661,7 @@ def process(folder, engines=None, inspect=None, simulation=False):
                 simulation=simulation,
                 context_stats=bundle.stats,
             )
-            write(
-                receipt,
-                encode(
-                    {
-                        k: v
-                        for k, v in state.items()
-                        if k not in ("pinned", "notes", "carry", "pending_carry")
-                    }
-                ),
-            )
+            save_receipt(receipt, state)
             write(folder / "state.json", encode(state))
             try:
                 new_id, result = engines.run_step(
@@ -653,21 +669,23 @@ def process(folder, engines=None, inspect=None, simulation=False):
                 )
                 if not ID.fullmatch(new_id) or not result.strip():
                     raise Fault("incomplete")
+                if live is not None:
+                    state["target_id"] = new_id
+                    result = workspace.finish(
+                        folder,
+                        state,
+                        ticket,
+                        bundle,
+                        live,
+                        result,
+                        lambda: flag.exists() and flag.read_text() == token,
+                    )
                 state.update(status="done", target_id=new_id, answer=check(result))
             except Exception as exc:
                 state.update(
                     status="paused", reason=getattr(exc, "kind", type(exc).__name__)
                 )
-            write(
-                receipt,
-                encode(
-                    {
-                        k: v
-                        for k, v in state.items()
-                        if k not in ("pinned", "notes", "carry", "pending_carry")
-                    }
-                ),
-            )
+            save_receipt(receipt, state)
             if state["status"] == "done":
                 advance(state)
             state.pop("pending_carry", None)
@@ -683,6 +701,9 @@ def version():
             for name in (
                 "desktop.py",
                 "handoff_context.py",
+                "workspace.py",
+                "workspace_tests.py",
+                "win_tests.py",
                 "engines.py",
                 "guard.py",
                 "relay.py",

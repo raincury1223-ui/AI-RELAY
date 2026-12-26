@@ -15,6 +15,7 @@ PROFILES = {
 DEFAULT = "standard"
 MAX_NOTE = 4096
 MAX_PROMPT = 262144
+WORKSPACE_PREFIX = "AI Relay workspace handoff (v1)."
 INSTRUCTIONS = (
     "Continue the latest user request in this conversation. Respond in the user's language. "
     "Use only the following conversational text. Do not call tools, access files, or perform external actions. "
@@ -31,6 +32,23 @@ class Bundle:
     pinned: str
     checkpoint: str
     memory: str = ""
+    project: dict = None
+
+
+def generated(text):
+    return text.lstrip().startswith((INSTRUCTIONS[:45], WORKSPACE_PREFIX))
+
+
+def without_project(messages):
+    # A project request and the JSON edit response must not enter ordinary chat history.
+    skip = False
+    result = []
+    for role, text in messages:
+        if role == "user":
+            skip = text.lstrip().startswith(WORKSPACE_PREFIX)
+        if not skip:
+            result.append((role, text))
+    return result
 
 
 _IMPORTANT = re.compile(
@@ -44,11 +62,7 @@ def remember(previous, messages, profile=DEFAULT):
     """Extract short, complete user statements, newest constraints win the space."""
     lines = list(dict.fromkeys(previous.splitlines()))
     for role, body in messages[-PROFILES[profile][1] :]:
-        if (
-            role != "user"
-            or not isinstance(body, str)
-            or body.lstrip().startswith(INSTRUCTIONS[:45])
-        ):
+        if role != "user" or not isinstance(body, str) or generated(body):
             continue
         try:
             check(body, max_bytes=MAX_PROMPT)
@@ -98,19 +112,31 @@ def compact(data):
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
-def build(messages, profile=DEFAULT, pinned="", folder=None, turn=None, memory=""):
+def build(
+    messages,
+    profile=DEFAULT,
+    pinned="",
+    folder=None,
+    turn=None,
+    memory="",
+    *,
+    project=None,
+    instructions=INSTRUCTIONS,
+):
     """Reserve the latest user request first. Never cut UTF-8 or forward orphan answers."""
     validate_options(profile, pinned)
     checkpoint = turn_note(folder, turn)
     _, count, limit = PROFILES[profile]
     payload = {"messages": []}
+    if project:
+        payload["project"] = project
     if pinned:
         payload["pinned_note"] = pinned
     if memory:
         payload["earlier_user_notes"] = check(memory, max_bytes=MAX_NOTE)
     if checkpoint:
         payload["current_turn_checkpoint"] = checkpoint
-    remaining = MAX_PROMPT - len((INSTRUCTIONS + compact(payload)).encode())
+    remaining = MAX_PROMPT - len((instructions + compact(payload)).encode())
     history = [
         (role, text)
         for role, text in messages
@@ -155,7 +181,7 @@ def build(messages, profile=DEFAULT, pinned="", folder=None, turn=None, memory="
     for _, text in chosen:
         check(text, max_bytes=limit)
     payload["messages"] = chosen
-    prompt = check(INSTRUCTIONS + compact(payload), max_bytes=MAX_PROMPT)
+    prompt = check(instructions + compact(payload), max_bytes=MAX_PROMPT)
     stats = {
         "profile": profile,
         "messages": len(chosen),
@@ -167,4 +193,9 @@ def build(messages, profile=DEFAULT, pinned="", folder=None, turn=None, memory="
     }
     if memory:
         stats["memory_bytes"] = len(memory.encode())
-    return Bundle(prompt, chosen, stats, pinned, checkpoint, memory)
+    if project:
+        stats.update(
+            workspace_files=len(project["files"]),
+            workspace_bytes=sum(len(v.encode()) for v in project["files"].values()),
+        )
+    return Bundle(prompt, chosen, stats, pinned, checkpoint, memory, project)

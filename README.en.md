@@ -96,7 +96,21 @@ Select a chat, open **Handoff context (接力上下文)**, choose a history rang
 
 If the Gemini log marks the latest user request as truncated, dispatch stops. During continuous handoff, AI Relay can restore a clipped first reply from its local receipt when the chat ID, prefix and suffix match.
 
-AI Relay excludes attachments, tool logs and project files. The receiving provider starts a separate conversation. The original window stays unchanged. Codex replies appear in Codex history and Gemini replies in Antigravity CLI history. Both are available in the dashboard.
+Desktop handoff defaults to conversation text. Attachments and tool logs are excluded. Project files require a separate opt-in. The receiving provider starts a separate conversation. The original window stays unchanged. Codex replies appear in Codex history and Gemini replies in Antigravity CLI history. Both are available in the dashboard.
+
+### Workspace handoff
+
+If Codex finishes a currency formatter and runs out of quota, Gemini can add a total function. Codex can then pick up those changes on a later transfer, even before you merge them.
+
+1. In **Desktop chats**, select the original enabled chat and open **Workspace (工作环境)**. Pick the project root. Add editable source files and read-only tests or documentation. Both lists will be shared with the receiving provider.
+2. Optionally enable **Run unittest in a Windows container** and click **Save authorization (保存授权)**. Check the outgoing text and files in **Handoff context → Local preview**. Enable **Continuous handoff** separately to follow the receiving chat.
+3. At dispatch, AI Relay rereads the selected files on disk and includes pending edits that passed validation. The receiver returns full replacements. AI Relay validates them on a copy. Review **Diff and test results (差异与测试结果)** before selecting **Merge into project (合入项目)**. AI Relay checks for conflicting changes and backs up the affected files before writing them individually. If a multi-file merge stops midway, check the backup and the files already written.
+
+![Workspace authorization and file preview](docs/images/workspace.png)
+
+- Select up to 32 existing UTF-8 files totaling 192,000 bytes. The full request limit is 262,144 bytes. Complete files and the latest user request take priority over older messages. AI Relay does not scan the repository, create new source files, transfer a terminal or virtual environment, or execute commands supplied by the model.
+- Default checks cover file scope and applicable Python and JSON syntax. Optional tests run in a [Windows AppContainer](https://learn.microsoft.com/en-us/windows/win32/secauthz/implementing-an-appcontainer) with a temporary CPython runtime and standard library. Include read-only `test*.py` files discoverable by `unittest` and any necessary package files. Third-party dependencies are unavailable. The test process has a 20-second timeout, a 384 MiB memory limit and no network capabilities. Container errors, timeouts, failed tests and empty suites block merging. Always review generated code.
+- The binding applies only to this chat and its authorized chain. **Detach (解除绑定)** stops future file sharing. Snapshots, results, logs and backups remain in plaintext under `%LOCALAPPDATA%\AI-Relay\desktop\<chat>\workspaces\`. Review pending changes before replacing the scope.
 
 ## Background operation and privacy
 
@@ -123,6 +137,8 @@ python -B setup_desktop.py --uninstall
 Task and chat records under `%LOCALAPPDATA%\AI-Relay` contain plaintext inputs and replies. Share only material both providers may process. Automatic screening catches some common secret formats.
 
 ## Testing and command line
+
+Run `python -B workspace_check.py` for a temporary project with three real CLI calls and two simulated quota interruptions. The check covers Codex → Gemini for totals, Gemini → Codex for discounts, preservation of the original and read-only tests, and a final test after merging the fixture. Use `--report new-file.json` to save a summary. Both subscriptions are used.
 
 Run `python -B desktop_check.py --chain` for a Codex → Gemini → Codex round trip. This uses two real model calls, reads both receiving transcripts and checks that `LARCH-21` becomes `LARCH-27`. Both interruptions are simulated. A separate natural Codex quota failure was verified against the dispatch receipt and Gemini reply. Natural exhaustion in the reverse direction and repeated natural transfers remain unverified.
 

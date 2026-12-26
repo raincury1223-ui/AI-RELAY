@@ -23,8 +23,10 @@ from ui import (
     right,
     row,
 )
+from workspace_panel import ERRORS as WORKSPACE_ERRORS
 
 ERRORS = {
+    **WORKSPACE_ERRORS,
     "linked": "该会话已由另一条连续接力管理，请在原会话中调整。",
     "sensitive": "含疑似敏感内容，已阻止接力。",
     "context": "请检查最新请求是否为空、过长或缺少文字。",
@@ -60,6 +62,11 @@ def describe(bundle):
         parts.append("【本回合备注】\n" + bundle.checkpoint)
     for role, text in bundle.messages:
         parts.append(("【用户】" if role == "user" else "【助手】") + "\n" + text)
+    if bundle.project:
+        title += f"   ·   {len(bundle.project['files'])} 个文件"
+        for name, content in bundle.project["files"].items():
+            mode = "可修改" if name in bundle.project["editable"] else "只读"
+            parts.append(f"【{mode} · {name}】\n{content}")
     return title, "\n\n".join(parts)
 
 
@@ -67,6 +74,7 @@ class ContextWindow:
     def __init__(self, chats, record):
         self.chats = chats
         self.source, self.ident, self.enabled, _, state, _ = record
+        self.bound = self.enabled and bool(state.get("workspace"))
         self.token = (
             (d.path_for(self.source, self.ident) / "enabled").read_text()
             if self.enabled
@@ -194,7 +202,12 @@ class ContextWindow:
             "点击「本地预览」查看当前选中的对话与备注，不会向模型发送请求。\n\n"
             "长期记忆会保留含目标、约束或待办等关键词的用户原句。关闭并保存可清空摘录。\n\n"
             "连续接力会把监听转到接手方生成的新会话。请在新会话继续提问，原会话保留总开关。\n\n"
-            "预览按当前回合生成。实际接力时会重新读取最新内容。附件、工具日志和项目文件不在共享范围内。",
+            "预览按当前回合生成。实际接力时会重新读取最新内容。附件和工具日志不在共享范围内。"
+            + (
+                "\n\n已绑定工作环境，接力时还会发送授权清单中的文件。"
+                if self.bound
+                else ""
+            ),
         )
 
     def close(self):
@@ -213,6 +226,8 @@ class ContextWindow:
         profile, pinned = self.options()
         opts = {"memory": self.memory.get(), "follow": self.follow.get()}
         scope = ""
+        if self.bound:
+            scope += "\n该会话已绑定工作环境，将同时发送授权清单中的项目文件。"
         if opts["memory"]:
             scope += "\n长期记忆会在本机保存并随请求附上最多 4096 字节的用户原句。"
         if opts["follow"]:
