@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import stat
 import time
 import uuid
@@ -43,7 +42,7 @@ SECRET = re.compile(
     r"|bearer\s+(?!<)[^\s\"']{6,}"
     r'|(?:password|passwd|secret|api[_-]?key|access[_-]?token|cookie|authorization)["\x27]?\s*[:=]\s*'
     r'(?!["\x27]{2}|(?:None|null|nil|undefined|True|False|true|false|str|int|bytes|Optional\b)(?:[\s,;)\]}]|$)'
-    r'|(?:os\.(?:getenv|environ)|process\.env|env\.|input\(|getpass|config\b|settings\b|args\b|kwargs\b|self\.)'
+    r"|(?:os\.(?:getenv|environ)|process\.env|env\.|input\(|getpass|config\b|settings\b|args\b|kwargs\b|self\.)"
     r'|["\x27]?(?:<[^>\s]+>|\*{3,}|YOUR_[A-Z0-9_]+|changeme|placeholder|example|dummy|todo|redacted)["\x27]?(?:[\s,;)\]}]|$))'
     r'["\x27]?[^\s"\x27,;)\]}]{4,}'
     r"|://[^/:\s]+:[^/@\s]+@"
@@ -357,29 +356,48 @@ def parse_step_line(line, default_file):
     return dict(file=default_file.strip(), instruction=text)
 
 
-def delete_run(root):
-    """Delete a completed or paused run directory if and only if no worker owns it."""
+def run_guard(root):
+    """Keep the run/rename interlock outside the directory being moved on Windows."""
+    guard = root.parent / ".locks" / root.name
+    guard.mkdir(parents=True, exist_ok=True)
+    return exclusive(guard)
+
+
+def move_run(root, restore=False):
+    """Archive or restore a whole task atomically, including every result and snapshot."""
     root = Path(root)
     if not re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{6}", root.name):
         raise Fault("id")
-    if not root.exists():
-        return False
-    if _is_link(root) or not root.is_dir():
-        raise Fault("link")
-    with contextlib.ExitStack() as stack:
-        if (root / "service").is_dir():
-            stack.enter_context(exclusive(root / "service"))
-        stack.enter_context(exclusive(root))
-        state_file = root / "STATE.json"
-        if state_file.is_file():
-            try:
-                status = load(state_file).get("status")
-            except (ValueError, AttributeError):
-                status = "paused"
-            if status not in ("done", "paused"):
+    archive = root.parent / ".archive"
+    archived = archive / root.name
+    source, dest = (archived, root) if restore else (root, archived)
+    with run_guard(root):
+        archive.mkdir(exist_ok=True)
+        if _is_link(archive):
+            raise Fault("link")
+        if not source.exists():
+            return False
+        if _is_link(source) or not source.is_dir():
+            raise Fault("link")
+        if os.path.lexists(dest):
+            raise Fault("duplicate")
+        with contextlib.ExitStack() as stack:
+            if (source / "service").is_dir():
+                stack.enter_context(exclusive(source / "service"))
+            stack.enter_context(exclusive(source))
+            state = load(source / "STATE.json")
+            if not isinstance(state, dict) or state.get("status") not in (
+                "done",
+                "paused",
+            ):
                 raise Fault("active")
-    shutil.rmtree(root)
+        source.rename(dest)
     return True
+
+
+def delete_run(root):
+    """Compatibility alias. No task files are erased."""
+    return move_run(root)
 
 
 def read_snapshot(root, record):

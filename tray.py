@@ -27,7 +27,12 @@ if IS_WINDOWS:
             ("msg", w.UINT),
             ("icon", w.HICON),
             ("tip", w.WCHAR * 128),
-            ("pad", c.c_byte * 900),
+            ("state", w.DWORD),
+            ("mask", w.DWORD),
+            ("info", w.WCHAR * 256),
+            ("timeout", w.UINT),
+            ("title", w.WCHAR * 64),
+            ("info_flags", w.DWORD),
         ]
 
     u.GetParent.argtypes = [w.HWND]
@@ -66,7 +71,7 @@ class Tray:
             self.hwnd, -4, c.cast(self.proc, c.c_void_p).value
         )
         self.data = Icon()
-        self.data.cbSize = Icon.tip.offset + 64 * c.sizeof(w.WCHAR)
+        self.data.cbSize = c.sizeof(Icon)
         self.data.hwnd = self.hwnd
         self.data.id = 1
         self.data.flags = 7
@@ -86,6 +91,17 @@ class Tray:
     def show(self):
         self.root.deiconify()
         self.root.lift()
+
+    def balloon(self, message):
+        if not self.active:
+            return False
+        data = Icon.from_buffer_copy(self.data)
+        data.flags = 0x10
+        data.info = message[:240]
+        data.title = "AI Relay"
+        data.info_flags = 1
+        data.timeout = 10000
+        return bool(notify(1, c.byref(data)))
 
     def close(self):
         if not IS_WINDOWS or self.data is None:

@@ -119,6 +119,7 @@ class Chats:
         self.note = left(label(line, "", 13, MUTED))
         self.toggle = right(button(line, "开启自动接力", self.switch, True), 10)
         self.settings = right(button(line, "接力上下文", self.settings_dialog), 0)
+        self.resume = button(line, "恢复监听", self.rearm)
         bottom = card(tab, expand=True, pady=(14, 0))
         bar = row(bottom)
         left(label(bar, "接手续答", 16, INK, True))
@@ -233,6 +234,7 @@ class Chats:
         selected = self.tree.selection()
         key = selected[0] if selected else None
         answer = ""
+        self.resume.pack_forget()
         self.settings.config(state="normal" if key in self.records else "disabled")
         if key not in self.records:
             self.toggle.config(state="disabled", text="开启自动接力")
@@ -244,10 +246,17 @@ class Chats:
                 state="disabled" if self.switching else "normal",
             )
             text = f"{d.NAMES[source]}    {ident}    ·    {desc}"
+            if flag and state.get("status") == "paused":
+                right(self.resume, 8)
             profile = state.get("profile", DEFAULT)
             if flag and isinstance(profile, str) and profile in PROFILES:
                 text += "   ·   " + caption(profile).replace("   ", " ")
             target = state.get("target")
+            if flag and (state.get("follow") or state.get("memory")):
+                text += "\n" + ("长期记忆已开启   " if state.get("memory") else "")
+                if state.get("follow"):
+                    current, mid = d.active_chat(state)
+                    text += f"连续接力  {state.get('hops', 0)} / {d.MAX_HOPS}   ·   当前 {d.NAMES[current]}  {mid[:8]}"
             if state.get("target_id") and target in d.NAMES:
                 text += f"\n→  {d.NAMES[target]}    {state['target_id']}"
                 stats = state.get("context_stats")
@@ -257,10 +266,14 @@ class Chats:
             if reason and flag:
                 text += "  ·  " + {
                     "dispatch_interrupted": "派单中断，请核对目标会话",
+                    "handoff_limit": "已达到连续接力上限",
+                    "linked": "接手会话已有独立监听",
+                    "FileNotFoundError": "会话日志暂不可用",
                     "quota_unconfirmed": "尚未确认额度耗尽",
                     "target_limit": "接手端暂无可用额度",
                     "sensitive": "含疑似敏感内容",
                     "attachment": "含附件，无法接力",
+                    "truncated": "最新请求在本地日志中被截断，请缩短后重新发送",
                     "context": "上下文超限",
                     "auth": "请登录 CLI",
                 }.get(reason, reason)
@@ -270,6 +283,28 @@ class Chats:
             self.last = (key, answer)
             self.copy.config(state="normal" if answer else "disabled")
             replace_text(self.answer, answer)
+
+    def rearm(self):
+        selected = self.tree.selection()
+        if not selected or selected[0] not in self.records or self.switching:
+            return
+        source, ident = self.records[selected[0]][:2]
+        if not messagebox.askyesno(
+            "恢复监听",
+            "请先确认接手端是否已有回复。恢复后跳过当前失败回合，重新计算接力次数，仅监听后续中断。",
+        ):
+            return
+        self.switching = True
+
+        def resume():
+            try:
+                d.rearm(source, ident)
+                message = ""
+            except Exception as exc:
+                message = "恢复失败 · " + getattr(exc, "kind", type(exc).__name__)
+            self.panel.q.put((self.switched, message))
+
+        threading.Thread(target=resume, daemon=True).start()
 
     def switch(self):
         sel = self.tree.selection()

@@ -1,7 +1,10 @@
 """Opt-in desktop chat relay. The only outbound context is selected conversational text."""
 
 import json
+import os
 import re
+import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -13,6 +16,9 @@ from relay import HOME, Fault, check, encode, exclusive, health, load, sha, writ
 
 BASE = HOME / "desktop"
 BRAIN = Path.home() / ".gemini/antigravity/brain"
+CLI_BRAIN = Path.home() / ".gemini/antigravity-cli/brain"
+MAX_HOPS = 4
+TRUNCATION = re.compile(r"\n<truncated \d+ bytes>\n")
 NAMES = {"codex": "Codex", "gemini": "Gemini"}
 OTHER = {"codex": "gemini", "gemini": "codex"}
 ID = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}")
@@ -41,12 +47,27 @@ def path_for(source, ident):
 
 
 def transcript(ident):
-    return BRAIN / ident / ".system_generated/logs/transcript.jsonl"
+    relative = Path(ident) / ".system_generated/logs/transcript.jsonl"
+    if not (BRAIN / relative).is_file() and (CLI_BRAIN / relative).is_file():
+        return CLI_BRAIN / relative
+    return BRAIN / relative
 
 
 def rpc_call(fn):
     with tempfile.TemporaryDirectory() as cwd:
         return codex_probe(cwd, fn)
+
+
+def gemini_user(text):
+    """CLI transcripts can wrap user input with host metadata and settings."""
+    if not isinstance(text, str):
+        return ""
+    if text.lstrip().startswith("<USER_REQUEST>"):
+        body, sep, _ = text.lstrip()[len("<USER_REQUEST>") :].partition(
+            "</USER_REQUEST>"
+        )
+        return body.strip() if sep else ""
+    return text
 
 
 def _gemini_preview(path):
@@ -65,7 +86,9 @@ def _gemini_preview(path):
             except ValueError:
                 continue
             if row.get("type") == "USER_INPUT" and row.get("source") == "USER_EXPLICIT":
-                text = " ".join(str(row.get("content", "")).split()).strip()
+                text = " ".join(gemini_user(row.get("content", "")).split()).strip()
+                if text.startswith(hc.INSTRUCTIONS[:45]):
+                    return "AI Relay · 接手续答"
                 if text:
                     return text[:42] + ("…" if len(text) > 42 else "")
     except OSError:
@@ -87,16 +110,17 @@ def list_chats():
         chats = rpc_call(read)
     except (Fault, OSError, KeyError):
         chats = []
-    if BRAIN.is_dir():
-        paths = [
-            p
-            for p in BRAIN.iterdir()
-            if ID.fullmatch(p.name) and transcript(p.name).is_file()
-        ]
-        for p in sorted(
-            paths, key=lambda p: transcript(p.name).stat().st_mtime, reverse=True
-        )[:50]:
-            chats.append(("gemini", p.name, _gemini_preview(transcript(p.name))))
+    paths = {
+        p.name
+        for brain in (BRAIN, CLI_BRAIN)
+        if brain.is_dir()
+        for p in brain.iterdir()
+        if ID.fullmatch(p.name) and transcript(p.name).is_file()
+    }
+    for ident in sorted(
+        paths, key=lambda i: transcript(i).stat().st_mtime, reverse=True
+    )[:50]:
+        chats.append(("gemini", ident, _gemini_preview(transcript(ident))))
     return chats
 
 
@@ -172,8 +196,8 @@ def codex_snapshot(ident, profile=hc.DEFAULT):
 
 def gemini_snapshot(ident, folder, profile=hc.DEFAULT, window_mb=None):
     window = (
-        window_mb or {hc.DEFAULT: 1, "long": 4, "extended": 8}[profile]
-    ) * 1024 * 1024
+        (window_mb or {hc.DEFAULT: 1, "long": 4, "extended": 8}[profile]) * 1024 * 1024
+    )
     p = transcript(ident)
     with p.open("rb") as f:
         f.seek(max(0, p.stat().st_size - window))
@@ -200,7 +224,7 @@ def gemini_snapshot(ident, folder, profile=hc.DEFAULT, window_mb=None):
         kind = row.get("type")
         if kind == "USER_INPUT" and row.get("source") == "USER_EXPLICIT":
             last = str(row["step_index"])
-            messages.append(("user", row.get("content", "")))
+            messages.append(("user", gemini_user(row.get("content", ""))))
         elif (
             kind == "PLANNER_RESPONSE"
             and row.get("status") == "DONE"
@@ -212,6 +236,10 @@ def gemini_snapshot(ident, folder, profile=hc.DEFAULT, window_mb=None):
     latest_user = next(text for role, text in reversed(messages) if role == "user")
     if not isinstance(latest_user, str) or not latest_user.strip():
         raise Fault("context")
+    if TRUNCATION.search(latest_user) and not latest_user.lstrip().startswith(
+        hc.INSTRUCTIONS[:45]
+    ):
+        raise Fault("truncated")
     end = rows[-1]
     failed = (
         end.get("status") == "ERROR"
@@ -227,11 +255,18 @@ def gemini_snapshot(ident, folder, profile=hc.DEFAULT, window_mb=None):
 
 
 def snapshot(source, ident, folder, profile=hc.DEFAULT):
-    return (
-        codex_snapshot(ident, profile)
-        if source == "codex"
-        else gemini_snapshot(ident, folder, profile)
-    )
+    if source == "codex":
+        return codex_snapshot(ident, profile)
+    try:
+        return gemini_snapshot(ident, folder, profile)
+    except Fault as exc:
+        if (
+            exc.kind != "empty"
+            or profile == "extended"
+            or not (folder / "stop.json").is_file()
+        ):
+            raise
+        return gemini_snapshot(ident, folder, profile, window_mb=8)
 
 
 def recent(source, ident, folder, profile):
@@ -246,8 +281,27 @@ def recent(source, ident, folder, profile):
         has_stop = (folder / "stop.json").is_file()
         if profile == hc.DEFAULT and not has_stop:
             raise
-        fallback_mb = 8 if profile == "extended" else 4
+        fallback_mb = 8 if profile == "extended" or has_stop else 4
         return gemini_snapshot(ident, folder, profile, window_mb=fallback_mb)
+
+
+def active_chat(state):
+    if state.get("follow") and state.get("cursor"):
+        source, ident = state["cursor"]
+        path_for(source, ident)
+        return source, ident
+    return state["source"], state["ident"]
+
+
+def linked_owner(source, ident):
+    for flag in BASE.glob("*/enabled"):
+        try:
+            state = load(flag.parent / "state.json")
+            if state.get("follow") and state.get("cursor") == [source, ident]:
+                return flag.parent
+        except (ValueError, OSError, AttributeError):
+            continue
+    return None
 
 
 def record_stop(event):
@@ -259,9 +313,14 @@ def record_stop(event):
         return
     ident = event.get("conversationId", "")
     folder = path_for("gemini", ident)
-    if not (folder / "enabled").exists():
+    owner = folder if (folder / "enabled").exists() else linked_owner("gemini", ident)
+    if not owner:
         return
-    profile = load(folder / "state.json").get("profile", hc.DEFAULT)
+    state = load(owner / "state.json")
+    if state.get("cursor") and active_chat(state) != ("gemini", ident):
+        return
+    folder.mkdir(parents=True, exist_ok=True)
+    profile = state.get("profile", hc.DEFAULT)
     try:
         turn, _, messages = gemini_snapshot(ident, folder, profile)
     except Fault as exc:
@@ -269,7 +328,10 @@ def record_stop(event):
             raise
         turn, _, messages = gemini_snapshot(ident, folder, profile, window_mb=8)
     users = [v for role, v in messages if role == "user"]
-    if not users or users[-1].strip() != str(event.get("lastUserInput", "")).strip():
+    if (
+        not users
+        or users[-1].strip() != gemini_user(event.get("lastUserInput", "")).strip()
+    ):
         return
     write(
         folder / "stop.json",
@@ -277,7 +339,9 @@ def record_stop(event):
     )
 
 
-def enable(source, ident, profile=hc.DEFAULT, pinned=""):
+def enable(source, ident, profile=hc.DEFAULT, pinned="", *, memory=False, follow=False):
+    if linked_owner(source, ident):
+        raise Fault("linked")
     hc.validate_options(profile, pinned)
     folder = path_for(source, ident)
     folder.mkdir(parents=True, exist_ok=True)
@@ -285,16 +349,16 @@ def enable(source, ident, profile=hc.DEFAULT, pinned=""):
         turn, failed, _ = recent(source, ident, folder, profile)
         if (folder / "enabled").exists():
             return
-        if (folder / "state.json").exists() and load(folder / "state.json")[
-            "status"
-        ] == "sending":
-            raise Fault("inflight")
+        if (folder / "state.json").exists():
+            recover(folder, load(folder / "state.json"))
         state = dict(
             source=source,
             ident=ident,
             baseline=turn,
             started_failed=failed,
             status="watching",
+            memory=memory is True,
+            follow=follow is True,
             profile=profile,
             pinned=pinned,
         )
@@ -306,7 +370,9 @@ def disable(source, ident):
     (path_for(source, ident) / "enabled").unlink(missing_ok=True)
 
 
-def configure(source, ident, profile, pinned, expected_token):
+def configure(
+    source, ident, profile, pinned, expected_token, *, memory=None, follow=None
+):
     """Change only an existing authorization. Do not replay or reset any turn."""
     hc.validate_options(profile, pinned)
     folder = path_for(source, ident)
@@ -319,15 +385,148 @@ def configure(source, ident, profile, pinned, expected_token):
             raise Fault("changed")
         if state["status"] == "sending":
             raise Fault("inflight")
+        if memory is not None:
+            state["memory"] = memory is True
+            if not state["memory"]:
+                state.pop("notes", None)
+        if follow is not None:
+            state["follow"] = follow is True
+            if not state["follow"]:
+                for k in ("cursor", "carry", "hops"):
+                    state.pop(k, None)
+        if profile != state.get("profile", hc.DEFAULT):
+            state.pop("carry", None)
         state.update(profile=profile, pinned=pinned)
         write(folder / "state.json", encode(state))
 
 
-def preview(source, ident, profile, pinned):
+def has_followup(messages):
+    latest = next((text for role, text in reversed(messages) if role == "user"), "")
+    return bool(latest.strip()) and not latest.lstrip().startswith(hc.INSTRUCTIONS[:45])
+
+
+def history(state, messages):
+    if not (state.get("follow") and state.get("cursor")):
+        return messages
+    # Gemini can clip both the generated prompt and its answer in the local log.
+    # Only use a full reply from the matching receipt for that initial exchange.
+    result = list(state.get("carry", []))
+    initial = False
+    for role, text in messages:
+        if role == "user" and text.lstrip().startswith(hc.INSTRUCTIONS[:45]):
+            initial = True
+            continue
+        if (
+            initial
+            and role == "assistant"
+            and state["cursor"] == ["gemini", state.get("target_id")]
+        ):
+            parts = TRUNCATION.split(text)
+            full = state.get("answer", "").strip()
+            if (
+                len(parts) == 2
+                and all(parts)
+                and full.startswith(parts[0])
+                and full.endswith(parts[1])
+            ):
+                text = full
+        initial = False
+        result.append((role, text))
+    return result
+
+
+def preview(source, ident, profile, pinned, *, memory=False, follow=False):
     hc.validate_options(profile, pinned)
     folder = path_for(source, ident)
+    state = {}
+    if (folder / "enabled").exists() and (folder / "state.json").is_file():
+        state = load(folder / "state.json")
+    if follow and state.get("cursor"):
+        source, ident = active_chat(state)
+        folder = path_for(source, ident)
+    else:
+        state.pop("cursor", None)
+    if profile != state.get("profile", hc.DEFAULT):
+        state.pop("carry", None)
     turn, _, messages = snapshot(source, ident, folder, profile)
-    return hc.build(messages, profile, pinned, folder, turn)
+    notes = hc.remember(state.get("notes", ""), messages, profile) if memory else ""
+    return hc.build(history(state, messages), profile, pinned, folder, turn, notes)
+
+
+def recover(folder, state):
+    """The owner lock proves that an earlier sending process has exited."""
+    if state.get("status") != "sending":
+        return state
+    source, ident = active_chat(state)
+    try:
+        ticket = sha(source + ident + state["turn"])
+        receipt = load(folder / (ticket + ".json"))
+        valid = (
+            receipt.get("turn") == state["turn"]
+            and receipt.get("source") == state["source"]
+            and receipt.get("ident") == state["ident"]
+            and receipt.get("target") == OTHER[source]
+        )
+        if (
+            valid
+            and receipt.get("status") == "done"
+            and ID.fullmatch(receipt.get("target_id", ""))
+            and receipt.get("answer")
+        ):
+            check(receipt["answer"])
+            state.update(
+                status="done",
+                target=receipt["target"],
+                target_id=receipt["target_id"],
+                answer=receipt["answer"],
+            )
+            advance(state)
+        elif valid and receipt.get("status") == "paused":
+            state.update(
+                status="paused", reason=receipt.get("reason", "dispatch_interrupted")
+            )
+        else:
+            raise Fault("incomplete")
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, Fault):
+        state.update(status="paused", reason="dispatch_interrupted")
+    state.pop("pending_carry", None)
+    write(folder / "state.json", encode(state))
+    return state
+
+
+def advance(state):
+    if not state.get("follow"):
+        return
+    if "pending_carry" in state:
+        state["carry"] = state.pop("pending_carry")
+    state["hops"] = state.get("hops", 0) + 1
+    state["cursor"] = [state["target"], state["target_id"]]
+    if state["hops"] >= MAX_HOPS:
+        state.update(status="paused", reason="handoff_limit")
+
+
+def rearm(source, ident):
+    """Acknowledge ambiguity and skip the current failed turn. Never resend it."""
+    folder = path_for(source, ident)
+    with exclusive(folder):
+        if not (folder / "enabled").exists():
+            raise Fault("changed")
+        state = recover(folder, load(folder / "state.json"))
+        if state["status"] != "paused":
+            raise Fault("changed")
+        current = active_chat(state)
+        turn, failed, _ = recent(
+            *current, path_for(*current), state.get("profile", hc.DEFAULT)
+        )
+        state.update(
+            status="watching",
+            baseline=turn,
+            baseline_id=current[1],
+            started_failed=failed,
+            hops=0,
+            reason="",
+        )
+        write(folder / "state.json", encode(state))
 
 
 def context(messages, profile=hc.DEFAULT):
@@ -345,20 +544,36 @@ def process(folder, engines=None, inspect=None, simulation=False):
             return
         token = flag.read_text()
         state = load(folder / "state.json")
+        if path_for(state["source"], state["ident"]) != folder:
+            raise Fault("changed")
+        if state["status"] == "sending":
+            return recover(folder, state)
         if state["status"] not in ("watching", "done"):
             return
-        source, ident = state["source"], state["ident"]
+        source, ident = active_chat(state)
+        current = path_for(source, ident)
+        if current != folder and (current / "enabled").exists():
+            raise Fault("linked")
         profile = state.get("profile", hc.DEFAULT)
         pinned = state.get("pinned", "")
         hc.validate_options(profile, pinned)
-        if path_for(source, ident) != folder:
-            raise Fault("changed")
         turn, failed, messages = (
-            recent(source, ident, folder, profile)
+            recent(source, ident, current, profile)
             if inspect is None
-            else inspect(source, ident, folder)
+            else inspect(source, ident, current)
         )
-        if not failed or (turn == state["baseline"] and state["started_failed"]):
+        if state.get("memory"):
+            notes = hc.remember(state.get("notes", ""), messages, profile)
+            if notes != state.get("notes", ""):
+                state["notes"] = notes
+                write(folder / "state.json", encode(state))
+        if not failed or (
+            turn == state["baseline"]
+            and state["started_failed"]
+            and state.get("baseline_id", state["ident"]) == ident
+        ):
+            return
+        if current != folder and not has_followup(messages):
             return
         ticket = sha(source + ident + turn)
         receipt = folder / (ticket + ".json")
@@ -371,7 +586,9 @@ def process(folder, engines=None, inspect=None, simulation=False):
         target = OTHER[source]
         engines = engines or Engines()
         with tempfile.TemporaryDirectory() as cwd:
-            continuation_prompt(folder, turn, messages, profile, pinned)
+            continuation_prompt(
+                current, turn, history(state, messages), profile, pinned
+            )
             if not simulation:
                 left, _ = health(engines.probe(source, cwd), time.time())
                 if left != 0:
@@ -384,18 +601,32 @@ def process(folder, engines=None, inspect=None, simulation=False):
             # Fetch older turns only for a confirmed outage or an explicit local preview.
             if inspect is None:
                 current_turn, failed_now, current_messages = snapshot(
-                    source, ident, folder, profile
+                    source, ident, current, profile
                 )
             else:
                 current_turn, failed_now, current_messages = inspect(
-                    source, ident, folder
+                    source, ident, current
                 )
             if (current_turn, failed_now) != (turn, True):
                 return
-            bundle = hc.build(current_messages, profile, pinned, folder, turn)
+            if current != folder and not has_followup(current_messages):
+                return
+            notes = (
+                hc.remember(state.get("notes", ""), current_messages, profile)
+                if state.get("memory")
+                else ""
+            )
+            bundle = hc.build(
+                history(state, current_messages), profile, pinned, current, turn, notes
+            )
             prompt = bundle.prompt
             if not flag.exists() or flag.read_text() != token:
                 return
+            if state.get("memory"):
+                state["notes"] = notes
+            if state.get("follow"):
+                state["pending_carry"] = bundle.messages
+            state.pop("reason", None)
             state.pop("answer", None)
             state.pop("target_id", None)
             state.update(
@@ -405,7 +636,16 @@ def process(folder, engines=None, inspect=None, simulation=False):
                 simulation=simulation,
                 context_stats=bundle.stats,
             )
-            write(receipt, encode({k: v for k, v in state.items() if k != "pinned"}))
+            write(
+                receipt,
+                encode(
+                    {
+                        k: v
+                        for k, v in state.items()
+                        if k not in ("pinned", "notes", "carry", "pending_carry")
+                    }
+                ),
+            )
             write(folder / "state.json", encode(state))
             try:
                 new_id, result = engines.run_step(
@@ -418,14 +658,45 @@ def process(folder, engines=None, inspect=None, simulation=False):
                 state.update(
                     status="paused", reason=getattr(exc, "kind", type(exc).__name__)
                 )
-            write(receipt, encode({k: v for k, v in state.items() if k != "pinned"}))
+            write(
+                receipt,
+                encode(
+                    {
+                        k: v
+                        for k, v in state.items()
+                        if k not in ("pinned", "notes", "carry", "pending_carry")
+                    }
+                ),
+            )
+            if state["status"] == "done":
+                advance(state)
+            state.pop("pending_carry", None)
             write(folder / "state.json", encode(state))
             return state
 
 
+def version():
+    here = Path(__file__).resolve().parent
+    return sha(
+        "".join(
+            (here / name).read_text(encoding="utf8")
+            for name in (
+                "desktop.py",
+                "handoff_context.py",
+                "engines.py",
+                "guard.py",
+                "relay.py",
+                "agy_adapter.py",
+            )
+        )
+    )
+
+
 def monitor():
     BASE.mkdir(parents=True, exist_ok=True)
+    running = version()
     with exclusive(BASE):
+        write(BASE / "monitor.json", encode(dict(pid=os.getpid(), version=running)))
         while True:
             flags = list(BASE.glob("*/enabled"))
             if not flags:
@@ -438,11 +709,34 @@ def monitor():
                 except Exception as exc:
                     write(folder / "warning", getattr(exc, "kind", type(exc).__name__))
             time.sleep(12)
+            # Reload only between dispatches, after a stable update.
+            try:
+                changed = version()
+                if changed != running:
+                    time.sleep(2)
+                    if changed == version():
+                        break
+            except OSError:
+                continue
+    restart_monitor()
+
+
+def restart_monitor():
+    args = [sys.executable, "-B", str(Path(__file__).resolve()), "monitor"]
+    if os.name == "nt":
+        # Windows execv joins unquoted arguments, breaking paths with spaces.
+        subprocess.Popen(
+            args,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    else:
+        os.execv(sys.executable, args)
 
 
 if __name__ == "__main__":
-    import sys
-
     if sys.argv[1:] == ["hook"]:
         try:
             record_stop(json.load(sys.stdin.buffer))

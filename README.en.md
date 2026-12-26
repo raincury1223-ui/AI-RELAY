@@ -48,7 +48,11 @@ The sidebar queries each provider separately and shows the lowest remaining frac
 
 1. Open **New task (新建任务)** and click **Load example (填入示例)**, enter steps manually (optionally prefixing a line with `[filename.ext]` to target a different file for that step), click **Export JSON (导出 JSON)** to save a template, or click **Import JSON task (导入 JSON 任务)** to load a multi-file pipeline such as [`examples/kinetics_pipeline.json`](examples/kinetics_pipeline.json). You can attach UTF-8 text or code files.
 2. Under **Required in final output (最终必须包含)**, enter terms to check, separated by `|`. Confirm that both providers may process the selected text and click **Start (开始托管)**.
-3. Under **Tasks and results (任务与结果)**, filter by goal, ID or status. **Preview snapshots (预览快照)** lets you read and copy any verified step, even while paused, and **Delete record (删除记录)** safely removes completed or paused local runs. Click **View results (查看结果)** to open the output folder. Review the files before merging them into your project.
+3. Under **Tasks and results (任务与结果)**, filter by goal, ID or status. **Preview snapshots (预览快照)** lets you read and copy any verified step. Click **View results (查看结果)** to open the output folder. Review the files before merging them into your project.
+
+Use **Project files (项目资料)** to review or remove selected UTF-8 files, including code and existing test reports. **Generate diff (生成差异)** takes an older and a newer file and adds only their unified diff. Applying changes clears the sharing confirmation. AI Relay does not scan the repository or execute generated code.
+
+**Archive (归档)** moves a completed or paused task into `runs/.archive/`, preserving its results, snapshots and pause state. Select **Archived (已归档)** in the status filter to inspect or **Restore (还原)** a task. Archiving does not free disk space.
 
 #### Routing settings
 
@@ -73,7 +77,10 @@ Search by title or ID, or check **Enabled only (只看已开启)**. Enabled chat
 
 #### Handoff context
 
-Select a chat, open **Handoff context (接力上下文)**, choose a history range and optionally enter a pinned note. **Local preview (本地预览)** shows the currently selected text and byte counts without calling a model or enabling handoff. Saving applies only to this chat. Existing authorizations retain the standard range.
+Select a chat, open **Handoff context (接力上下文)**, choose a history range and optionally enter a pinned note. **Local preview (本地预览)** shows the selected text and byte counts without calling a model or enabling handoff. Upgrades preserve existing settings. Both options below are off by default.
+
+- **Long-term memory (长期记忆)** uses keywords to extract goals, decisions, requirements and next steps from user messages. It stores up to 16 lines and 4,096 bytes in local plaintext and includes them with each handoff. It may miss constraints or retain outdated ones. Turn it off and save to clear the excerpts. Pin important instructions manually.
+- **Continuous handoff (连续接力)** saves the selected messages and follows the receiving chat. Continue asking questions in that new chat. Another handoff requires a new user request interrupted by confirmed quota exhaustion and a readable local transcript. Monitoring pauses after four transfers. The original chat controls the chain. Turn this option off and save to clear the carried messages and return monitoring to the original chat.
 
 | History range | Maximum messages | Text budget |
 | --- | ---: | ---: |
@@ -87,9 +94,16 @@ Select a chat, open **Handoff context (接力上下文)**, choose a history rang
 - A **pinned note** of up to 4,096 bytes is stored locally in plaintext and included at every handoff. Use it for project goals or terminology. A separate checkpoint of up to 4,096 bytes is included only for the matching turn.
 - One KB means 1,000 UTF-8 bytes. Available history, serialization overhead and the 262,144-byte total prompt limit may reduce the message count. Provider context windows and quotas still apply.
 
+If the Gemini log marks the latest user request as truncated, dispatch stops. During continuous handoff, AI Relay can restore a clipped first reply from its local receipt when the chat ID, prefix and suffix match.
+
 AI Relay excludes attachments, tool logs and project files. The receiving provider starts a separate conversation. The original window stays unchanged. Codex replies appear in Codex history and Gemini replies in Antigravity CLI history. Both are available in the dashboard.
 
 ## Background operation and privacy
+
+- **Status notifications (状态通知)** can report handoffs, completion, waiting and pauses while the dashboard is open or in the tray. They contain only status information. Visibility depends on Windows notification settings.
+- After at least three readings over ten minutes and a decline of at least one percentage point in the same quota window, the sidebar estimates time remaining from recent consumption. This estimate never affects routing.
+- Every minute, the dashboard checks for waiting tasks whose workers have exited. It skips manually paused and interrupted running steps. After an interrupted desktop dispatch, a complete receipt restores the reply. An uncertain outcome pauses monitoring. Check the receiving chat before clicking **Resume monitoring (恢复监听)** to skip the current failed turn and reset the transfer count.
+- Between checks the monitor reloads changed core files once they are stable. Restart the monitor once when upgrading from an earlier version.
 
 While open, the dashboard checks the monitor lock every 30 seconds and attempts to restart a missing monitor only if a chat is enabled. Closing the dashboard stops these checks and leaves submitted jobs and enabled monitors running. After signing back into Windows, run `pythonw -B desktop.py monitor` to resume monitoring. The monitor exits when no chat is enabled.
 
@@ -110,7 +124,9 @@ Task and chat records under `%LOCALAPPDATA%\AI-Relay` contain plaintext inputs a
 
 ## Testing and command line
 
-Offline tests cover quota detection, duplicate dispatches, checkpoint recovery, and Windows process management. Bidirectional tests used real model calls with simulated quota signals. Automatic desktop handoff after actual subscription exhaustion remains unverified. Running `live_check.py` or `desktop_check.py` uses quota and creates test conversations.
+Run `python -B desktop_check.py --chain` for a Codex → Gemini → Codex round trip. This uses two real model calls, reads both receiving transcripts and checks that `LARCH-21` becomes `LARCH-27`. Both interruptions are simulated. A separate natural Codex quota failure was verified against the dispatch receipt and Gemini reply. Natural exhaustion in the reverse direction and repeated natural transfers remain unverified.
+
+Offline tests cover quota detection, duplicate dispatches, checkpoint recovery, archiving and Windows process management. Running `live_check.py` or `desktop_check.py` uses quota and creates test conversations.
 
 The optional `python -B desktop_check.py --long-context` makes one real request to each provider. It uses 95 synthetic messages (about 104 KB with whitespace padding) and a simulated outage to check transmission and retrieval of a fact from the first message together with a pinned note.
 
@@ -132,7 +148,9 @@ Save this JSON as `task.json`. Submission authorizes both providers to process t
 }
 ```
 
-Run `python -B worker.py submit task.json` and check `STATE.json` and `result/number.txt` in the returned directory (expected result: `30`). Additional CLI subcommands include `python -B worker.py probe`, `python -B worker.py list`, `python -B worker.py pause <id>`, `python -B worker.py resume <id>`, `python -B worker.py delete <id>`, `python -B worker.py clean`, and the 6-step example `python -B worker.py submit examples/kinetics_pipeline.json`.
+Run `python -B worker.py submit task.json` and check `STATE.json` and `result/number.txt` in the returned directory. The expected result is `30`. For a six-step example, use `python -B worker.py submit examples/kinetics_pipeline.json`.
+
+Append `probe`, `list`, `pause <id>` or `resume <id>` to `python -B worker.py` to check quota or manage runs. Use `archive <id>`, `archived` and `restore <id>` to archive, list archived tasks and restore them. The legacy `delete <id>` now archives a task. The `clean` command archives completed tasks in bulk.
 
 </details>
 

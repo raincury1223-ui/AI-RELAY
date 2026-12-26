@@ -1,6 +1,7 @@
 """Bounded text-only chat history. No model calls, summarization or disk caching."""
 
 import json
+import re
 from dataclasses import dataclass
 
 from relay import Fault, check, load
@@ -29,6 +30,40 @@ class Bundle:
     stats: dict
     pinned: str
     checkpoint: str
+    memory: str = ""
+
+
+_IMPORTANT = re.compile(
+    r"目标|决定|约定|要求|务必|不要|必须|记住|待办|下一步|优先|保留|计划|限制|请用|"
+    r"\b(?:goal|decision|remember|must|never|prefer|todo|next step|requirement)\b",
+    re.I,
+)
+
+
+def remember(previous, messages, profile=DEFAULT):
+    """Extract short, complete user statements, newest constraints win the space."""
+    lines = list(dict.fromkeys(previous.splitlines()))
+    for role, body in messages[-PROFILES[profile][1] :]:
+        if (
+            role != "user"
+            or not isinstance(body, str)
+            or body.lstrip().startswith(INSTRUCTIONS[:45])
+        ):
+            continue
+        try:
+            check(body, max_bytes=MAX_PROMPT)
+        except Fault:
+            continue
+        for raw in body.splitlines():
+            line = raw.strip()
+            if not _IMPORTANT.search(line) or len(line.encode()) > 480:
+                continue
+            if line in lines:
+                lines.remove(line)
+            lines.append(line)
+            while len(lines) > 16 or len("\n".join(lines).encode()) > MAX_NOTE:
+                lines.pop(0)
+    return check("\n".join(lines), max_bytes=MAX_NOTE)
 
 
 def validate_options(profile, pinned):
@@ -63,7 +98,7 @@ def compact(data):
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
-def build(messages, profile=DEFAULT, pinned="", folder=None, turn=None):
+def build(messages, profile=DEFAULT, pinned="", folder=None, turn=None, memory=""):
     """Reserve the latest user request first. Never cut UTF-8 or forward orphan answers."""
     validate_options(profile, pinned)
     checkpoint = turn_note(folder, turn)
@@ -71,6 +106,8 @@ def build(messages, profile=DEFAULT, pinned="", folder=None, turn=None):
     payload = {"messages": []}
     if pinned:
         payload["pinned_note"] = pinned
+    if memory:
+        payload["earlier_user_notes"] = check(memory, max_bytes=MAX_NOTE)
     if checkpoint:
         payload["current_turn_checkpoint"] = checkpoint
     remaining = MAX_PROMPT - len((INSTRUCTIONS + compact(payload)).encode())
@@ -128,4 +165,6 @@ def build(messages, profile=DEFAULT, pinned="", folder=None, turn=None):
         "pinned_bytes": len(pinned.encode()),
         "checkpoint_bytes": len(checkpoint.encode()),
     }
-    return Bundle(prompt, chosen, stats, pinned, checkpoint)
+    if memory:
+        stats["memory_bytes"] = len(memory.encode())
+    return Bundle(prompt, chosen, stats, pinned, checkpoint, memory)

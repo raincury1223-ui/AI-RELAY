@@ -3,6 +3,7 @@
 import time
 import tkinter as tk
 
+from activity import UsageTrend
 from ui import (
     BLUE,
     NAV,
@@ -59,6 +60,9 @@ class Meter:
         self.note = label(host, "暂未查询", 12, SUB)
         self.note.pack(anchor="w", pady=(5, 0))
         self.level = None
+        self.trend = UsageTrend()
+        self.estimate = label(host, "", 12, SUB)
+        self.estimate.pack(anchor="w")
 
     def draw(self):
         c = self.track
@@ -70,6 +74,7 @@ class Meter:
 
     def show(self, level, reset, error):
         self.level = level
+        self.estimate.config(text=self.trend.record(level, reset))
         if level is None:
             self.value.config(text="—", fg=SUB)
             self.note.config(text=error or "暂无可用数据")

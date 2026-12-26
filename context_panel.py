@@ -13,6 +13,7 @@ from ui import (
     MUTED,
     button,
     card,
+    check,
     combo,
     font,
     label,
@@ -24,10 +25,12 @@ from ui import (
 )
 
 ERRORS = {
+    "linked": "该会话已由另一条连续接力管理，请在原会话中调整。",
     "sensitive": "含疑似敏感内容，已阻止接力。",
     "context": "请检查最新请求是否为空、过长或缺少文字。",
     "size": "文本超过当前字节上限。",
     "attachment": "最新回合包含附件，无法接力。",
+    "truncated": "最新请求在本地日志中被截断，请缩短后重新发送。",
     "changed": "会话授权已变化，请关闭窗口并重新选择。",
     "busy": "监听正在处理这条会话，请稍后重试。",
     "inflight": "已有接力在处理中。",
@@ -49,6 +52,8 @@ def describe(bundle):
     if stats["omitted"]:
         title += f"   ·   省略 {stats['omitted']} 条"
     parts = []
+    if bundle.memory:
+        parts.append("【长期记忆 · 用户原句】\n" + bundle.memory)
     if bundle.pinned:
         parts.append("【固定备注】\n" + bundle.pinned)
     if bundle.checkpoint:
@@ -82,9 +87,12 @@ class ContextWindow:
         main.pack(fill="both", expand=True, padx=20, pady=16)
         bar = row(main, (0, 4))
         left(label(bar, "接力上下文", 22, INK, True))
-        self.route = d.NAMES[self.source] + "  →  " + d.NAMES[d.OTHER[self.source]]
-        right(label(bar, self.route, 15, BLUE, True), 0)
-        label(main, self.ident, 13, MUTED).pack(anchor="w", pady=(0, 12))
+        self.cursor = (
+            d.active_chat(state) if self.enabled and state.get("cursor") else None
+        )
+        self.route_label = right(label(bar, "", 15, BLUE, True), 0)
+        self.id_label = label(main, self.ident, 13, MUTED)
+        self.id_label.pack(anchor="w", pady=(0, 12))
         footer = tk.Frame(main, bg=BG)
         footer.pack(side="bottom", fill="x", pady=(12, 0))
         self.save_btn = right(
@@ -133,6 +141,24 @@ class ContextWindow:
             self.note.insert("1.0", state["pinned"])
         self.note.edit_modified(False)
         self.note.bind("<<Modified>>", self.edited)
+        switches = row(options, (9, 0))
+        self.memory = tk.BooleanVar(value=self.enabled and state.get("memory") is True)
+        self.follow = tk.BooleanVar(value=self.enabled and state.get("follow") is True)
+        left(
+            check(
+                switches, "长期记忆 · 摘录用户目标和约束", self.memory, self.invalidate
+            )
+        )
+        right(
+            check(
+                switches,
+                "连续接力 · 跟随新会话，最多 4 次",
+                self.follow,
+                self.invalidate,
+            ),
+            0,
+        )
+        self.switches = switches.winfo_children()
         preview = card(main, expand=True, pady=(12, 0), pad=(16, 12))
         bar = row(preview)
         self.preview_btn = right(button(bar, "本地预览", self.preview), 0)
@@ -150,6 +176,14 @@ class ContextWindow:
 
     def invalidate(self, event=None):
         self.revision += 1
+        source, self.current_id = (
+            self.cursor
+            if self.follow.get() and self.cursor
+            else (self.source, self.ident)
+        )
+        self.route = d.NAMES[source] + "  →  " + d.NAMES[d.OTHER[source]]
+        self.route_label.config(text=self.route)
+        self.id_label.config(text=self.current_id)
         n = len(self.options()[1].encode())
         self.counter.config(
             text=f"{n} / {MAX_NOTE} B", fg=BLUE if n <= MAX_NOTE else "#b74420"
@@ -158,6 +192,8 @@ class ContextWindow:
         replace_text(
             self.body,
             "点击「本地预览」查看当前选中的对话与备注，不会向模型发送请求。\n\n"
+            "长期记忆会保留含目标、约束或待办等关键词的用户原句。关闭并保存可清空摘录。\n\n"
+            "连续接力会把监听转到接手方生成的新会话。请在新会话继续提问，原会话保留总开关。\n\n"
             "预览按当前回合生成。实际接力时会重新读取最新内容。附件、工具日志和项目文件不在共享范围内。",
         )
 
@@ -175,6 +211,12 @@ class ContextWindow:
         if self.busy:
             return
         profile, pinned = self.options()
+        opts = {"memory": self.memory.get(), "follow": self.follow.get()}
+        scope = ""
+        if opts["memory"]:
+            scope += "\n长期记忆会在本机保存并随请求附上最多 4096 字节的用户原句。"
+        if opts["follow"]:
+            scope += "\n连续接力将保存本次所选文字，跟随新会话并允许其后续文字双向交接，最多 4 次。"
         try:
             validate_options(profile, pinned)
         except d.Fault as ex:
@@ -182,16 +224,22 @@ class ContextWindow:
             return
         if saving and not messagebox.askyesno(
             "确认本会话的共享范围",
-            f"{self.route}    ·    {caption(profile)}\n{self.ident}\n\n"
+            f"{self.route}    ·    {caption(profile)}\n{self.current_id}\n\n"
             f"仅在确认订阅额度中断后发送。除历史文字外，还会附上固定备注（{len(pinned.encode())} 字节）"
-            "与本回合已有的备注（最多 4096 字节）。固定备注以明文保存在本机。确认允许接手方处理这些内容？",
+            f"与本回合已有的备注（最多 4096 字节）。{scope}\n记录以明文保存在本机。确认允许接手方处理这些内容？",
             parent=self.win,
         ):
             return
         self.busy = True
         self.saving = saving
         revision = self.revision
-        for widget in (self.save_btn, self.preview_btn, self.choice, self.note):
+        for widget in (
+            self.save_btn,
+            self.preview_btn,
+            self.choice,
+            self.note,
+            *self.switches,
+        ):
             widget.config(state="disabled")
         self.stats.config(text="正在保存…" if saving else "正在读取本机会话…")
         replace_text(self.body, "")
@@ -199,13 +247,13 @@ class ContextWindow:
         def work():
             try:
                 if not saving:
-                    result = d.preview(self.source, self.ident, profile, pinned)
+                    result = d.preview(self.source, self.ident, profile, pinned, **opts)
                 elif self.enabled:
                     result = d.configure(
-                        self.source, self.ident, profile, pinned, self.token
+                        self.source, self.ident, profile, pinned, self.token, **opts
                     )
                 else:
-                    result = d.enable(self.source, self.ident, profile, pinned)
+                    result = d.enable(self.source, self.ident, profile, pinned, **opts)
             except Exception as exc:
                 result = getattr(exc, "kind", type(exc).__name__)
             self.chats.panel.q.put((self.finish, (revision, result)))
@@ -218,7 +266,7 @@ class ContextWindow:
             return
         self.busy = False
         self.saving = False
-        for widget in (self.save_btn, self.preview_btn, self.note):
+        for widget in (self.save_btn, self.preview_btn, self.note, *self.switches):
             widget.config(state="normal")
         self.choice.config(state="readonly")
         if isinstance(result, str):

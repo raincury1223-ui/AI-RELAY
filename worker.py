@@ -20,6 +20,8 @@ from relay import (
     exclusive,
     health,
     load,
+    move_run,
+    run_guard,
     write,
 )
 
@@ -58,7 +60,7 @@ def start(root, resume=False):
 def run_worker(root, resume=False):
     if not re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{6}", root.name):
         raise Fault("id")
-    with exclusive(root / "service"):
+    with run_guard(root), exclusive(root / "service"):
         while True:
             s = Relay(root).run(resume)
             resume = False
@@ -96,8 +98,10 @@ def probe_once(model=None):
     return summary
 
 
-def list_runs():
+def list_runs(archived=False):
     runs_dir = HOME / "runs"
+    if archived:
+        runs_dir = runs_dir / ".archive"
     if not runs_dir.exists():
         return []
     rows = []
@@ -124,21 +128,23 @@ def list_runs():
 def clean_runs(include_paused=False):
     runs_dir = HOME / "runs"
     if not runs_dir.exists():
-        return {"deleted": [], "skipped": 0}
+        return {"archived": [], "skipped": 0}
     allowed = ("done", "paused") if include_paused else ("done",)
-    deleted = []
+    archived = []
     skipped = 0
     for root in sorted(runs_dir.glob("*")):
+        if root.name.startswith("."):
+            continue
         try:
             state = load(root / "STATE.json")
             if state.get("status") not in allowed:
                 skipped += 1
                 continue
             if delete_run(root):
-                deleted.append(root.name)
-        except (Fault, OSError, ValueError):
+                archived.append(root.name)
+        except (Fault, OSError, ValueError, AttributeError):
             skipped += 1
-    return {"deleted": deleted, "skipped": skipped}
+    return {"archived": archived, "skipped": skipped}
 
 
 if __name__ == "__main__":
@@ -154,6 +160,9 @@ if __name__ == "__main__":
             "probe",
             "list",
             "delete",
+            "archive",
+            "restore",
+            "archived",
             "clean",
         ],
     )
@@ -164,8 +173,12 @@ if __name__ == "__main__":
     args = p.parse_args()
     if args.action == "probe":
         print(json.dumps(probe_once(args.model), ensure_ascii=False, indent=2))
-    elif args.action == "list":
-        print(json.dumps(list_runs(), ensure_ascii=False, indent=2))
+    elif args.action in ("list", "archived"):
+        print(
+            json.dumps(
+                list_runs(args.action == "archived"), ensure_ascii=False, indent=2
+            )
+        )
     elif args.action == "clean":
         print(
             json.dumps(
@@ -181,16 +194,15 @@ if __name__ == "__main__":
         launch(root)
         print(root)
     else:
-        if not args.target or not re.fullmatch(
-            r"\d{8}-\d{6}-[0-9a-f]{6}", args.target
-        ):
+        if not args.target or not re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{6}", args.target):
             p.error("invalid id")
         root = HOME / "runs" / args.target
         if args.action == "pause":
             write(root / "pause", "pause")
-        elif args.action == "delete":
-            delete_run(root)
-            print("deleted", root.name)
+        elif args.action in ("delete", "archive", "restore"):
+            if not move_run(root, restore=args.action == "restore"):
+                p.error("run not found")
+            print("restored" if args.action == "restore" else "archived", root.name)
         elif args.action == "status":
             print(json.dumps(load(root / "STATE.json"), ensure_ascii=False, indent=2))
         elif args.action == "resume":

@@ -13,6 +13,7 @@ from engines import Engines
 def run():
     d.BASE = d.HOME / "desktop-tests" / uuid.uuid4().hex
     d.BRAIN = d.BASE / "brain"
+    d.CLI_BRAIN = d.BASE / "cli-brain"
     d.BASE.mkdir(parents=True)
     engine = Engines()
     first = "记住代号 LIME-84。只回答这个代号。"
@@ -144,14 +145,100 @@ def long_context():
     print("PASS")
 
 
+def chain():
+    """Read both real target logs. Only the interruptions and user turns are simulated."""
+    from unittest.mock import patch
+
+    from relay import encode, write
+
+    with tempfile.TemporaryDirectory() as tmp, patch.object(d, "BASE", Path(tmp)):
+        ident = str(uuid.uuid4())
+        root = d.path_for("codex", ident)
+        root.mkdir()
+        write(root / "enabled", "test")
+        write(
+            root / "state.json",
+            encode(
+                dict(
+                    source="codex",
+                    ident=ident,
+                    status="watching",
+                    profile="extended",
+                    follow=True,
+                    memory=True,
+                    baseline="base",
+                    started_failed=False,
+                )
+            ),
+        )
+
+        def start(*args):
+            return (
+                "first",
+                True,
+                [
+                    (
+                        "user",
+                        "项目目标是测试代号传递，请记住代号 LARCH-21。只回复这个代号。",
+                    )
+                ],
+            )
+
+        first = d.process(root, inspect=start, simulation=True)
+        if first.get("target") != "gemini" or "LARCH-21" not in first.get("answer", ""):
+            raise SystemExit(first.get("reason", "Gemini reply check failed"))
+        gid = first["target_id"]
+        _, failed, rows = d.gemini_snapshot(gid, d.path_for("gemini", gid))
+        if (
+            failed
+            or "LARCH-21" not in rows[-1][1]
+            or not rows[0][1].startswith(d.hc.INSTRUCTIONS[:45])
+        ):
+            raise SystemExit("Gemini transcript check failed")
+
+        def again(source, current, folder):
+            if (source, current) != ("gemini", gid):
+                raise SystemExit("Relay did not follow the receiving chat")
+            return (
+                "second",
+                True,
+                rows + [("user", "把刚才代号中的数字加 6，只回复新代号。")],
+            )
+
+        second = d.process(root, inspect=again, simulation=True)
+        if (
+            second.get("target") != "codex"
+            or second.get("hops") != 2
+            or "LARCH-27" not in second.get("answer", "")
+        ):
+            raise SystemExit(second.get("reason", "Codex reply check failed"))
+        if any(
+            token in str(second["carry"])
+            for token in (d.hc.INSTRUCTIONS[:45], "<ADDITIONAL_METADATA>")
+        ):
+            raise SystemExit("Unexpected prompt or metadata")
+        if "LARCH-27" not in d.codex_snapshot(second["target_id"])[2][-1][1]:
+            raise SystemExit("Codex transcript check failed")
+        print("PASS Codex -> Gemini -> Codex (2 simulated interruptions)")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--chain",
+        action="store_true",
+        help="Test continuous handoff with two real model calls and simulated failures",
+    )
+    mode.add_argument(
         "--long-context",
         action="store_true",
         help="Use two real model calls with a 104 KB whitespace-padded conversation",
     )
-    if parser.parse_args().long_context:
+    args = parser.parse_args()
+    if args.chain:
+        chain()
+    elif args.long_context:
         long_context()
     else:
         run()

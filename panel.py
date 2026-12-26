@@ -11,17 +11,19 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
+from activity import Activity
 from chat_panel import Chats
+from project_panel import ProjectWindow
 from relay import (
     HOME,
     Engines,
     Fault,
     create,
-    delete_run,
     encode,
     exclusive,
     health,
     load,
+    move_run,
     parse_step_line,
     read_input,
     read_snapshot,
@@ -71,6 +73,7 @@ LABELS = dict(
     done="已完成",
 )
 WHY = dict(
+    unchanged="两个版本的文字内容相同",
     most_available="按剩余额度选择",
     low="触及额度预警线",
     quota="订阅额度耗尽",
@@ -105,7 +108,7 @@ WHY = dict(
     steps="需提供 1 至 32 步",
     goal="请填写任务目标",
     busy="任务正在后台运行，请先暂停",
-    active="仅可删除已完成或已暂停的任务",
+    active="仅可归档已完成或已暂停的任务",
     id="无效的任务编号",
 )
 
@@ -141,10 +144,14 @@ class Panel:
         self.page = 0
         self.settings = HOME / "panel.json"
         try:
-            enabled = load(self.settings).get("auto_refresh", True) is True
+            settings = load(self.settings)
+            enabled = settings.get("auto_refresh", True) is True
+            notices = settings.get("notifications", True) is True
         except (OSError, ValueError, AttributeError):
             enabled = True
+            notices = True
         self.auto = tk.BooleanVar(value=enabled)
+        self.notices = tk.BooleanVar(value=notices)
         r.title("AI Relay  ·  双向任务接力")
         ico = Path(__file__).with_name("relay.ico")
         if os.name == "nt" and ico.is_file():
@@ -159,11 +166,14 @@ class Panel:
         space = tk.Frame(r, bg=BG)
         space.pack(fill="both", expand=True, padx=24, pady=(22, 14))
         self.tray = Tray(r)
+        self.activity = Activity(HOME, self.notify)
+        self.next_scan = 0
         footer = tk.Frame(space, bg=BG)
         footer.pack(side="bottom", fill="x", pady=(12, 0))
         left(label(footer, "关闭面板后，后台任务和已开启的监听会继续运行。", 13, MUTED))
         if self.tray.active:
             right(button(footer, "收起到托盘", r.withdraw), 0)
+            right(check(footer, "状态通知", self.notices, self.save_settings))
         else:
             right(button(footer, "退出面板", self.quit), 0)
         self.pages = [tk.Frame(space, bg=BG) for _ in range(3)]
@@ -185,9 +195,7 @@ class Panel:
             self.chats.refresh()
 
     def build_form(self, new):
-        tools = heading(
-            new, "新建任务", "将目标拆成步骤，按顺序执行并保存每一步通过验收的版本。"
-        )
+        tools = heading(new, "新建任务", "按顺序执行，逐步保存通过验收的版本。")
         right(button(tools, "导出 JSON", self.export_json))
         right(button(tools, "导入 JSON 任务", self.import_json))
         right(button(tools, "填入示例", self.example), 0)
@@ -233,6 +241,7 @@ class Panel:
         line = row(main, (0, 8))
         left(label(line, "任务目标", 16, INK, True))
         self.chosen = label(line, "可选  ·  UTF-8 文本或代码", 13, MUTED)
+        right(button(line, "项目资料", lambda: ProjectWindow(self)), 8)
         right(button(line, "＋  添加文件", self.pick), 8)
         self.clear_btn = right(button(line, "清空", self.clear), 6)
         self.clear_btn.config(state="disabled")
@@ -295,7 +304,7 @@ class Panel:
         left(label(bar, "查找任务", 14, INK, True))
         self.query = tk.StringVar()
         self.filter = right(
-            combo(bar, ["全部状态", "进行中", "已暂停", "已完成"], 10), 10
+            combo(bar, ["全部状态", "进行中", "已暂停", "已完成", "已归档"], 10), 10
         )
         entry(bar, textvariable=self.query).pack(fill="x", expand=True, ipady=6)
         self.tree = table(
@@ -309,7 +318,7 @@ class Panel:
             ],
         )
         self.query.trace_add("write", lambda *_: self.render_tasks())
-        self.filter.bind("<<ComboboxSelected>>", lambda e: self.render_tasks())
+        self.filter.bind("<<ComboboxSelected>>", lambda e: self.update_tasks())
         self.tree.bind("<<TreeviewSelect>>", lambda e: self.detail())
         detail = card(page, expand=True, pady=(14, 0))
         self.info = label(detail, "选择任务查看记录", 14, INK, True, anchor="w")
@@ -320,7 +329,7 @@ class Panel:
         for name, text in [
             ("pause", "暂停派单"),
             ("resume", "继续 / 恢复"),
-            ("delete", "删除记录"),
+            ("delete", "归档"),
             ("result", "查看结果"),
             ("folder", "任务目录"),
             ("preview", "预览快照"),
@@ -368,14 +377,17 @@ class Panel:
             }
             if len(items) != len(paths):
                 raise Fault("duplicate")
-            self.files = items
-            self.consent.set(False)
-            self.clear_btn.config(state="normal")
-            self.chosen.config(
-                text=str(len(items)) + " 个文件  ·  " + ", ".join(items)[:22]
-            )
+            self.set_files(items)
         except Exception as ex:
             self.warn(ex)
+
+    def set_files(self, items):
+        if not items:
+            return self.clear()
+        self.files = items
+        self.consent.set(False)
+        self.clear_btn.config(state="normal")
+        self.chosen.config(text=f"{len(items)} 个文件  ·  " + ", ".join(items)[:16])
 
     def warn(self, ex):
         messagebox.showwarning(
@@ -393,9 +405,7 @@ class Panel:
             if s.strip()
         ]
         if steps:
-            required = [
-                s.strip() for s in self.required.get().split("|") if s.strip()
-            ]
+            required = [s.strip() for s in self.required.get().split("|") if s.strip()]
             if required:
                 steps[-1]["contains"] = required
         return dict(
@@ -477,7 +487,11 @@ class Panel:
     def action(self, mode):
         if not self.tree.selection():
             return
-        root = HOME / "runs" / self.tree.selection()[0]
+        archived = self.filter.current() == 4
+        run = HOME / "runs" / self.tree.selection()[0]
+        root = run.parent / ".archive" / run.name if archived else run
+        if archived and mode in ("pause", "resume"):
+            return
         try:
             s = load(root / "STATE.json")
             if mode == "preview":
@@ -497,12 +511,7 @@ class Panel:
                         )
                 launch(root, True)
             if mode == "delete":
-                if not messagebox.askyesno(
-                    "删除任务记录",
-                    f"确认删除本地任务记录与快照？\n\n{self.tasks.get(root.name, {}).get('goal', root.name)[:80]}\n{root.name}",
-                ):
-                    return
-                delete_run(root)
+                move_run(run, restore=archived)
                 self.tasks.pop(root.name, None)
                 self.update_tasks()
                 return
@@ -558,12 +567,27 @@ class Panel:
         except Exception as ex:
             self.warn(ex)
 
-    def toggle_auto(self):
+    def notify(self, message):
+        if self.notices.get():
+            self.tray.balloon(message)
+
+    def save_settings(self):
         try:
             HOME.mkdir(parents=True, exist_ok=True)
-            write(self.settings, encode({"auto_refresh": self.auto.get()}))
+            write(
+                self.settings,
+                encode(
+                    {
+                        "auto_refresh": self.auto.get(),
+                        "notifications": self.notices.get(),
+                    }
+                ),
+            )
         except OSError as exc:
             self.warn(exc)
+
+    def toggle_auto(self):
+        self.save_settings()
         if self.auto.get():
             self.refresh()
 
@@ -605,7 +629,12 @@ class Panel:
 
     def update_tasks(self):
         current = {}
-        for root in sorted((HOME / "runs").glob("*"), reverse=True):
+        base = HOME / "runs"
+        if self.filter.current() == 4:
+            base = base / ".archive"
+        for root in sorted(base.glob("*"), reverse=True):
+            if root.name.startswith("."):
+                continue
             try:
                 s = load(root / "STATE.json")
                 if root.name not in self.tasks:
@@ -624,6 +653,9 @@ class Panel:
         self.render_tasks()
 
     def render_tasks(self):
+        self.actions["delete"].config(
+            text="还原" if self.filter.current() == 4 else "归档"
+        )
         query = self.query.get().casefold().strip()
         visible = []
         count = 0
@@ -633,7 +665,7 @@ class Panel:
             group = {"paused": 2, "done": 3}.get(status, 1)
             count += group == 1
             if (
-                self.filter.current() not in (0, group)
+                self.filter.current() not in (0, group, 4)
                 or query not in (task["goal"] + " " + ident).casefold()
             ):
                 continue
@@ -675,7 +707,8 @@ class Panel:
             return
         ident = sel[0]
         s, pending = self.states[ident]
-        sign = (ident, len(s["events"]), s["status"], pending)
+        archived = self.filter.current() == 4
+        sign = (ident, len(s["events"]), s["status"], pending, archived)
         if self.signature == sign:
             return
         self.signature = sign
@@ -683,9 +716,11 @@ class Panel:
         for key, b in self.actions.items():
             active = {
                 "result": status == "done",
-                "pause": status not in ("done", "paused") and not pending,
-                "resume": status != "done",
-                "delete": status in ("done", "paused") and not pending,
+                "pause": not archived
+                and status not in ("done", "paused")
+                and not pending,
+                "resume": not archived and status != "done",
+                "delete": status in ("done", "paused"),
                 "folder": True,
                 "preview": bool(s.get("accepted")),
             }[key]
@@ -711,6 +746,9 @@ class Panel:
 
     def tick(self):
         self.r.after(1500, self.tick)
+        if not self.offline and time.monotonic() >= self.next_scan:
+            self.next_scan = time.monotonic() + 6
+            self.activity.scan()
         while not self.q.empty():
             callback, value = self.q.get_nowait()
             callback(value)
