@@ -645,6 +645,14 @@ def process(folder, engines=None, inspect=None, simulation=False):
                 notes,
             )
             prompt = bundle.prompt
+            parts = None
+            if (
+                live is not None
+                and target == "gemini"
+                and len(prompt.encode()) > workspace.GEMINI_PART_BYTES
+            ):
+                parts = workspace.gemini_parts(prompt)
+                bundle.stats["transfer_turns"] = len(parts[0]) + 1
             if not flag.exists() or flag.read_text() != token:
                 return
             if state.get("memory"):
@@ -664,9 +672,18 @@ def process(folder, engines=None, inspect=None, simulation=False):
             save_receipt(receipt, state)
             write(folder / "state.json", encode(state))
             try:
-                new_id, result = engines.run_step(
-                    target, prompt, cwd, 240, conversation=True
-                )
+
+                def authorized():
+                    return flag.exists() and flag.read_text() == token
+
+                if parts:
+                    new_id, result = engines.run_workspace_parts(
+                        *parts, cwd, authorized
+                    )
+                else:
+                    new_id, result = engines.run_step(
+                        target, prompt, cwd, 240, conversation=True
+                    )
                 if not ID.fullmatch(new_id) or not result.strip():
                     raise Fault("incomplete")
                 if live is not None:
@@ -678,7 +695,7 @@ def process(folder, engines=None, inspect=None, simulation=False):
                         bundle,
                         live,
                         result,
-                        lambda: flag.exists() and flag.read_text() == token,
+                        authorized,
                     )
                 state.update(status="done", target_id=new_id, answer=check(result))
             except Exception as exc:

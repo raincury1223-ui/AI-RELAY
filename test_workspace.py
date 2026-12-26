@@ -1,6 +1,7 @@
 """Offline development handoff checks. No providers or real projects."""
 
 import os
+import sys
 import tempfile
 import unittest
 import uuid
@@ -11,6 +12,7 @@ import desktop as d
 import workspace as ws
 from relay import Fault, encode, load, sha, write
 from test_desktop import Mock
+from test_relay import fake_bearer
 
 
 class WorkspaceTests(unittest.TestCase):
@@ -122,19 +124,139 @@ class WorkspaceTests(unittest.TestCase):
                 ws.parse(result, self.scope["editable"])
 
     def test_live_secret_blocked_before_dispatch(self):
-        write(self.file, "Bearer abcdefghijk")
+        write(self.file, fake_bearer())
         with self.assertRaisesRegex(Fault, "sensitive"):
             self.go()
         self.assertFalse(self.prompts)
+
+    def test_self_hosting_filter(self):
+        for path in [
+            Path(__file__).with_name("relay.py"),
+            *Path(__file__).parent.glob("test_*.py"),
+        ]:
+            text = path.read_text(encoding="utf-8")
+            self.assertEqual(ws.check(text, max_bytes=ws.BUDGET), text)
+            ws.check(encode({path.name: text}), max_bytes=ws.BUDGET)
+            with self.assertRaisesRegex(Fault, "sensitive"):
+                ws.check(text + "\n" + fake_bearer(), max_bytes=ws.BUDGET)
+
+    def test_binary_resources_are_local_only(self):
+        icon = ws.IMAGE_HEADERS[".ico"] + b"LOCAL_IMAGE_CONTENT"
+        (self.root / "demo.ico").write_bytes(icon)
+        write(self.root / ".gitignore", "cache/\n")
+        write(self.root / "LICENSE", "test project")
+        self.bind(
+            ws.scope(self.root, ["lib/value.py"], ["demo.ico", ".gitignore", "LICENSE"])
+        )
+        state = self.go()
+        out = ws.artifact(self.folder, state["workspace_last"]["id"])
+        self.assertEqual((out / "result/demo.ico").read_bytes(), icon)
+        self.assertEqual((out / "base/demo.ico").read_bytes(), icon)
+        self.assertIn(ws.asset_info(icon)["sha256"], self.prompts[0])
+        self.assertNotIn("LOCAL_IMAGE_CONTENT", self.prompts[0])
+        (self.root / "demo.ico").write_bytes(icon + b"changed")
+        with self.assertRaisesRegex(Fault, "workspace_conflict"):
+            ws.review(self.folder, state)
+        for name in ("demo.ico", "notes.png", ".gitignore", "LICENSE"):
+            with self.assertRaisesRegex(Fault, "workspace_readonly"):
+                ws.scope(self.root, [name], [])
+        (self.root / "demo.ico").write_bytes(b"not an icon")
+        with self.assertRaisesRegex(Fault, "workspace_asset"):
+            ws.read_project_file(self.root / "demo.ico")
+
+    def test_explicit_git_import(self):
+        with (
+            patch.object(ws.shutil, "which", return_value="git"),
+            patch.object(ws.subprocess, "run") as git,
+        ):
+            git.return_value.stdout = b"lib/value.py\0test_value.py\0"
+            cfg = ws.tracked_scope(self.root, True)
+            self.assertTrue(cfg["tests"])
+            self.assertEqual(cfg["editable"], ["lib/value.py"])
+            self.assertEqual(cfg["reference"], ["test_value.py"])
+            self.assertNotIn("private.txt", ws.snapshot(cfg))
+            git.return_value.stdout += b".env\0"
+            with self.assertRaisesRegex(Fault, "filename"):
+                ws.tracked_scope(self.root)
+
+    def test_larger_project_limits(self):
+        keys = [f"module{i}.py" for i in range(ws.LIMIT)]
+        ws.scope(self.root, keys, [])
+        with self.assertRaisesRegex(Fault, "workspace_scope"):
+            ws.scope(self.root, keys + ["extra.py"], [])
+        with self.assertRaisesRegex(Fault, "size"):
+            ws.bounded([("big.txt", "a" * (ws.BUDGET + 1))])
+        with self.assertRaisesRegex(Fault, "size"):
+            ws.bounded([("big.ico", b"x" * (ws.ASSET_BUDGET + 1))])
+        with self.assertRaisesRegex(Fault, "context"):
+            ws.hc.build([("user", "new")], project={"files": {"a.txt": "\n" * 600000}})
+
+    def test_gemini_transfer_bounds_and_role_filter(self):
+        large = "模型🙂" * 38000
+        task = {
+            "messages": [["user", "a" * 180000]],
+            "project": {"files": {"a.py": large, "b.py": "x=1"}, "editable": ["a.py"]},
+        }
+        parts, final = ws.gemini_parts(ws.INTRO + ws.hc.compact(task))
+        self.assertTrue(
+            all(len(p.encode()) <= ws.GEMINI_PART_BYTES - 100 for p in parts)
+        )
+        self.assertLessEqual(len(final.encode()), ws.GEMINI_PART_BYTES)
+        self.assertEqual("".join(ws.chunks(large, 10001)), large)
+        self.assertTrue(all(ws.hc.generated(p) for p in parts + [final]))
+        rows = [
+            (role, body)
+            for p in parts + [final]
+            for role, body in [("user", p), ("assistant", "receipt")]
+        ]
+        self.assertEqual(
+            ws.hc.without_project(rows + [("user", "next")]), [("user", "next")]
+        )
+
+    def test_gemini_multipart_requires_ack_and_same_chat(self):
+        engines = d.Engines()
+        ident = str(uuid.uuid4())
+
+        def receive(name, part, cwd, timeout, conversation, resume):
+            self.assertTrue(conversation)
+            self.assertIn(resume, (None, ident))
+            return ident, part.splitlines()[-1]
+
+        with patch.object(engines, "run_step", side_effect=receive) as call:
+            result = engines.run_workspace_parts(
+                ["first", "second"], "done", self.base, lambda: True
+            )
+            self.assertEqual(result, (ident, "done"))
+            self.assertEqual(
+                [c.kwargs["resume"] for c in call.call_args_list], [None, ident, ident]
+            )
+        with patch.object(engines, "run_step", return_value=(ident, "wrong")) as call:
+            with self.assertRaisesRegex(Fault, "workspace_ack"):
+                engines.run_workspace_parts(["first"], "done", self.base, lambda: True)
+            self.assertEqual(call.call_count, 1)
+        with patch.object(engines, "run_step", side_effect=receive):
+            with self.assertRaisesRegex(Fault, "changed"):
+                engines.run_workspace_parts(
+                    ["first"], "done", self.base, iter([True, False]).__next__
+                )
+
+        def switch(*args, **kwargs):
+            _, answer = receive(*args, **kwargs)
+            return (ident if kwargs["resume"] is None else str(uuid.uuid4())), answer
+
+        with patch.object(engines, "run_step", side_effect=switch):
+            with self.assertRaisesRegex(Fault, "workspace_session"):
+                engines.run_workspace_parts(["first"], "done", self.base, lambda: True)
 
     def test_extended_preview_reserves_full_files_and_latest_request(self):
         write(self.file, "#" + "s" * 158000)
         rows = [("user", "a" * 120000), ("assistant", "ok"), ("user", "newest")]
         with patch.object(d, "snapshot", return_value=("next", True, rows)):
             bundle = d.preview("codex", self.ident, "extended", "")
-        self.assertEqual(bundle.messages, [rows[-1]])
+        self.assertEqual(bundle.messages, rows)
         self.assertEqual(len(bundle.project["files"]["lib/value.py"]), 158001)
-        self.assertLessEqual(bundle.stats["prompt_bytes"], ws.hc.MAX_PROMPT)
+        self.assertGreater(bundle.stats["prompt_bytes"], ws.hc.MAX_PROMPT)
+        self.assertLessEqual(bundle.stats["prompt_bytes"], ws.hc.WORKSPACE_PROMPT)
 
     def test_block_conflicting_merge_or_changed_tests(self):
         state = self.go()
@@ -222,7 +344,10 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn("x = 2", ws.review(self.folder, recovered)[2])
         self.assertEqual(len(self.prompts), 1)
 
-    @unittest.skipUnless(os.name == "nt", "Windows AppContainer")
+    @unittest.skipUnless(
+        os.name == "nt" and not hasattr(sys, "_relay_test_temp"),
+        "requires a host AppContainer launcher",
+    )
     def test_local_container_is_read_only_and_separate(self):
         project = self.base / "test-fixture"
         project.mkdir()
@@ -244,7 +369,10 @@ class Boundary(unittest.TestCase):
         ok, log = ws.run_tests(project)
         self.assertTrue(ok, log)
 
-    @unittest.skipUnless(os.name == "nt", "Windows AppContainer")
+    @unittest.skipUnless(
+        os.name == "nt" and not hasattr(sys, "_relay_test_temp"),
+        "requires a host AppContainer launcher",
+    )
     def test_timeout_and_zero_tests(self):
         project = self.base / "test-fixture"
         project.mkdir()

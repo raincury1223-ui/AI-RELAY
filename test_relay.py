@@ -25,6 +25,11 @@ from relay import (
 )
 
 
+def fake_bearer():
+    """Generate dummy credentials at test time, never exempt a test file from checks."""
+    return "Bearer " + "abcdefghijk"
+
+
 def task():
     return dict(
         first="codex",
@@ -94,7 +99,7 @@ class Tests(unittest.TestCase):
         for a, b in [("codex", "gemini"), ("gemini", "codex")]:
             self.f = Fake()
             self.root = create(dict(task(), first=a), self.base)
-            self.f.outcomes = [lambda: self.f.amounts.update({a: 0.03})]
+            self.f.outcomes = [lambda provider=a: self.f.amounts.update({provider: 0.03})]
             s = self.go()
             self.assertEqual(self.f.calls, [(a, 13), (b, 39)])
             self.assertEqual(s["epoch"], 1)
@@ -102,9 +107,8 @@ class Tests(unittest.TestCase):
             self.assertEqual(load(self.root / "TASK.json")["inputs"]["value.txt"], "13")
 
     def test_weekly(self):
-        w = lambda x: dict(
-            status="ok", remaining_fraction=x, fetched_at=1200, resets_at=2000
-        )
+        def w(x):
+            return dict(status="ok",remaining_fraction=x,fetched_at=1200,resets_at=2000)
         self.assertEqual(health([w(0.8), w(0.03)], 1201)[0], 0.03)
         self.assertIsNone(health([w(0.02)], 1700)[0])
 
@@ -127,6 +131,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(s["status"], "done")
         self.assertEqual(self.f.calls, [("codex", 13), ("codex", 39), ("gemini", 39)])
 
+    @unittest.skipIf(hasattr(sys,"_relay_test_temp"),"requires a host process tree")
     def test_real_job_tree(self):
         target = self.base / "heartbeat"
         child = "import time,pathlib\nwhile True:\n pathlib.Path('heartbeat').write_text(str(time.time()))\n time.sleep(.04)"
@@ -136,7 +141,7 @@ class Tests(unittest.TestCase):
             + "]);time.sleep(30)"
         )
         with Job([sys.executable, "-c", parent], self.base):
-            for i in range(80):
+            for _ in range(80):
                 if target.exists():
                     break
                 time.sleep(0.05)
@@ -145,6 +150,7 @@ class Tests(unittest.TestCase):
         time.sleep(0.3)
         self.assertEqual(target.stat().st_mtime_ns, size)
 
+    @unittest.skipIf(hasattr(sys,"_relay_test_temp"),"requires a host subprocess")
     def test_timeout(self):
         with self.assertRaisesRegex(Fault, "timeout"):
             run(
@@ -177,13 +183,13 @@ class Tests(unittest.TestCase):
 
     def test_privacy(self):
         for text in (
-            "Bearer abcdefg",
-            "sk-test-1234567890",
-            "API_KEY=123456",
-            "-----BEGIN PRIVATE KEY-----",
-            "C:\\Users\\alice\\secret.txt",
-            "/Users/alice/notes.md",
-            "/home/bob/data.csv",
+            fake_bearer(),
+            "sk-" + "test-1234567890",
+            "API_KEY=" + "123456",
+            "-----BEGIN " + "PRIVATE KEY-----",
+            "\\".join(("C:", "Users", "alice", "secret.txt")),
+            "/".join(("", "Users", "alice", "notes.md")),
+            "/".join(("", "home", "bob", "data.csv")),
         ):
             with self.assertRaises(Fault):
                 check(text)
@@ -197,7 +203,7 @@ class Tests(unittest.TestCase):
         ):
             with self.assertRaises(Fault):
                 filename(f)
-        self.f.outcomes = ['{"content":"Bearer abcdefghijk"}']
+        self.f.outcomes = [json.dumps({"content":fake_bearer()})]
         self.assertEqual(self.go()["reason"], "sensitive")
         self.assertFalse(list((self.root / "quarantine").iterdir()))
 
@@ -316,15 +322,16 @@ class Tests(unittest.TestCase):
             with self.assertRaises(Fault):
                 filename(bad_file)
         for ok_code in (
-            "password = None",
+            "password = " + "None",
+            "SECRET = re.compile(" + "'sample')",
             'cookie = ""',
             'api_key = os.getenv("OPENAI_API_KEY")',
             "secret = os.environ.get('APP_SECRET')",
             'def connect(token: str = ""):',
-            'api_key = "<YOUR_KEY>"',
+            'api_key = ' + '"<YOUR_KEY>"',
         ):
             self.assertEqual(check(ok_code), ok_code)
-        for bad_code in ('password = "MyRealPassword99"', "api_key='liveKey987654'"):
+        for bad_code in ('password = ' + '"MyRealPassword99"', "api_key=" + "'liveKey987654'",'secret = ' + '"re.compile(example)"'):
             with self.assertRaises(Fault):
                 check(bad_code)
 

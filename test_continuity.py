@@ -15,7 +15,7 @@ from activity import Activity, UsageTrend
 from project_panel import difference
 from relay import Fault, encode, load, write
 from test_desktop import Mock
-from test_relay import Fake, task
+from test_relay import Fake, fake_bearer, task
 
 
 class Continuity(unittest.TestCase):
@@ -127,7 +127,7 @@ class Continuity(unittest.TestCase):
         self.go("early", "要求：全程使用米制单位", False)
         for i in range(100):
             self.go(str(i), "ok", False)
-        self.go("bad", "必须记住 Bearer abcdefghijk", False)
+        self.go("bad", "必须记住 " + fake_bearer(), False)
         self.go("late", "计算答案")
         payload = json.loads(self.model.calls[-1][1].split("\n", 1)[1])
         self.assertEqual(payload["earlier_user_notes"], "要求：全程使用米制单位")

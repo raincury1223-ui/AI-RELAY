@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 import desktop
 import relay
 from relay import Fault, Relay, create, encode, exclusive, load, write
-from test_relay import Fake, task
+from test_relay import Fake, fake_bearer, task
 
 try:
     import tkinter as tk
@@ -115,7 +115,7 @@ class Routing(unittest.TestCase):
         self.assertEqual(self.fake.run_step.call_count, 3)
 
     def test_repair_never_retries_sensitive_output(self):
-        self.fake.outcomes = ['{"content":"Bearer abcdefghijk"}']
+        self.fake.outcomes = [encode({"content":fake_bearer()})]
         self.assertEqual(self.run_task()["reason"], "sensitive")
         self.assertEqual(len(self.fake.calls), 1)
 

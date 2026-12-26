@@ -9,14 +9,21 @@ from pathlib import Path
 
 from guard import Fault
 
-RUNNER = """
-import os, sys, unittest
+RUNNER = r"""
+import os, sys, unittest, tempfile
+from pathlib import Path
+# AppContainer's TempState has a long prefix. Allow nested test projects to
+# exceed MAX_PATH even when the machine-wide setting is disabled.
+scratch = tempfile.gettempdir()
+if len(scratch)>2 and scratch[1]==":":
+    tempfile.tempdir = "\\\\?\\" + scratch
+sys._relay_test_temp=Path(tempfile.gettempdir())
 sys.path.insert(0, os.getcwd())
 suite = unittest.defaultTestLoader.discover('.', pattern='test*.py')
 result = unittest.TextTestRunner(verbosity=2).run(suite)
 if not result.wasSuccessful() or result.testsRun <= len(result.skipped):
     sys.exit(1)
-print('RELAY_TESTS_OK',result.testsRun)
+print('RELAY_TESTS_OK',result.testsRun-len(result.skipped),'SKIPPED',len(result.skipped))
 """
 
 

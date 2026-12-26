@@ -15,6 +15,7 @@ PROFILES = {
 DEFAULT = "standard"
 MAX_NOTE = 4096
 MAX_PROMPT = 262144
+WORKSPACE_PROMPT = 1048576
 WORKSPACE_PREFIX = "AI Relay workspace handoff (v1)."
 INSTRUCTIONS = (
     "Continue the latest user request in this conversation. Respond in the user's language. "
@@ -136,7 +137,8 @@ def build(
         payload["earlier_user_notes"] = check(memory, max_bytes=MAX_NOTE)
     if checkpoint:
         payload["current_turn_checkpoint"] = checkpoint
-    remaining = MAX_PROMPT - len((instructions + compact(payload)).encode())
+    budget = WORKSPACE_PROMPT if project else MAX_PROMPT
+    remaining = budget - len((instructions + compact(payload)).encode())
     history = [
         (role, text)
         for role, text in messages
@@ -181,7 +183,7 @@ def build(
     for _, text in chosen:
         check(text, max_bytes=limit)
     payload["messages"] = chosen
-    prompt = check(instructions + compact(payload), max_bytes=MAX_PROMPT)
+    prompt = check(instructions + compact(payload), max_bytes=budget)
     stats = {
         "profile": profile,
         "messages": len(chosen),
@@ -194,8 +196,11 @@ def build(
     if memory:
         stats["memory_bytes"] = len(memory.encode())
     if project:
+        assets = project.get("local_assets", {})
         stats.update(
-            workspace_files=len(project["files"]),
+            workspace_files=len(project["files"]) + len(assets),
+            workspace_assets=len(assets),
+            asset_bytes=sum(item["bytes"] for item in assets.values()),
             workspace_bytes=sum(len(v.encode()) for v in project["files"].values()),
         )
     return Bundle(prompt, chosen, stats, pinned, checkpoint, memory, project)

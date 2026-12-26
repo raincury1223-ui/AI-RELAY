@@ -7,11 +7,13 @@ import re
 import shutil
 import threading
 import time
+import uuid
 from pathlib import Path
 
 from guard import Fault, Job, run
 
 ROOT = Path(__file__).resolve().parent
+GEMINI_PART_BYTES = 156000
 AGY_SETTINGS = json.dumps(
     {
         "useG1Credits": False,
@@ -105,7 +107,7 @@ def codex_probe(cwd, action=None):
             q.put(None)
 
         def drain():
-            for line in p.stderr:
+            for _ in p.stderr:
                 pass
 
         p.readers = [threading.Thread(target=fn, daemon=True) for fn in (reader, drain)]
@@ -125,7 +127,7 @@ def codex_probe(cwd, action=None):
                 try:
                     r = q.get(timeout=max(0, deadline - time.monotonic()))
                 except queue.Empty:
-                    raise Fault("timeout")
+                    raise Fault("timeout") from None
                 if not r:
                     raise Fault("probe_exit")
                 if r.get("id") == index:
@@ -262,7 +264,40 @@ class Engines:
             return []
         return parse_usage(payload, self.model, time.time())
 
-    def run_step(self, name, prompt, cwd, timeout, conversation=False):
+    def run_workspace_parts(self, parts, final, cwd, authorized):
+        """Stage large Gemini requests in one explicit session. Never resume by recency."""
+        session = None
+        deadline = time.monotonic() + 480
+        for index, part in enumerate([*parts, final]):
+            if not authorized():
+                raise Fault("changed")
+            remaining = int(deadline - time.monotonic())
+            if remaining < 10:
+                raise Fault("timeout")
+            ack = None
+            if index < len(parts):
+                ack = "RECEIVED-" + uuid.uuid4().hex[:12]
+                part += f"\nEnd of data. Reply with exactly this one line and nothing else:\n{ack}"
+            if len(part.encode()) > GEMINI_PART_BYTES:
+                raise Fault("size")
+            ident, answer = self.run_step(
+                "gemini",
+                part,
+                cwd,
+                min(240, remaining),
+                conversation=True,
+                resume=session,
+            )
+            if not re.fullmatch(
+                r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", ident
+            ) or (session and ident != session):
+                raise Fault("workspace_session")
+            if ack and answer.strip() != ack:
+                raise Fault("workspace_ack")
+            session = ident
+        return session, answer
+
+    def run_step(self, name, prompt, cwd, timeout, conversation=False, *, resume=None):
         if name == "codex":
             return codex_step(prompt, cwd, timeout, conversation)
         from agy_adapter import parse_result
@@ -278,6 +313,8 @@ class Engines:
         ]
         if self.model:
             args += ["--model", self.model]
+        if resume:
+            args += ["--conversation", resume]
         body = (
             json.dumps(
                 {"event": "user", "message": {"content": prompt}}, ensure_ascii=False
@@ -303,4 +340,4 @@ class Engines:
                 return results[0]["conversation_id"], answer
             return answer
         except (ValueError, KeyError, TypeError, AttributeError):
-            raise Fault("gemini_failed")
+            raise Fault("gemini_failed") from None

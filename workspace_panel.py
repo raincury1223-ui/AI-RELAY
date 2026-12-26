@@ -7,7 +7,7 @@ from tkinter import filedialog, messagebox
 
 import desktop as d
 import workspace as ws
-from relay import Fault, load, read_input, sha
+from relay import Fault, load, sha
 from ui import (
     AMBER,
     BG,
@@ -29,8 +29,13 @@ from ui import (
 )
 
 ERRORS = {
+    "workspace_ack": "Gemini 未确认收到完整分段，已暂停。",
+    "workspace_session": "Gemini 分段接收会话发生变化，已暂停。",
     "workspace_conflict": "项目文件有其他改动，请比较原件和副本。",
-    "workspace_scope": "至少添加一个可修改的文件，文件总数不能超过 32。",
+    "workspace_scope": f"至少添加一个可修改的文件，文件总数不能超过 {ws.LIMIT}。",
+    "workspace_asset": "PNG 或 ICO 文件头无效。",
+    "workspace_git": "无法读取 Git 跟踪清单，请确认所选目录属于 Git 仓库。",
+    "workspace_readonly": "图片、图标、LICENSE 和 .gitignore 只能设为只读。",
     "workspace_tests": "test*.py 只能设为只读。运行单测须添加只读测试文件。",
     "workspace_validation": "改动未通过语法检查",
     "workspace_test_failed": "单元测试未通过，详见工作环境",
@@ -104,6 +109,7 @@ class WorkspaceWindow:
         top = card(body, pad=(15, 12))
         line = row(top)
         left(button(line, "选择项目目录", self.pick))
+        right(button(line, "导入 Git 清单", self.import_git), 0)
         self.path = left(label(line, "", 14, INK, True))
         line = row(top, (10, 0))
         left(button(line, "添加可改文件", lambda: self.add("editable")))
@@ -119,7 +125,7 @@ class WorkspaceWindow:
             [
                 ("name", "  项目相对路径", 0),
                 ("mode", "授权范围", 104),
-                ("bytes", "UTF-8 字节", 122),
+                ("bytes", "字节", 122),
             ],
         )
         self.tree.bind("<<TreeviewSelect>>", lambda e: self.display())
@@ -144,6 +150,24 @@ class WorkspaceWindow:
             self.files = {}
             self.refresh()
 
+    def import_git(self):
+        if not self.root:
+            self.pick()
+        if not self.root:
+            return
+        try:
+            cfg = ws.tracked_scope(self.root)
+            ws.snapshot(cfg)
+            self.files = {
+                name: mode for mode in ("editable", "reference") for name in cfg[mode]
+            }
+            self.refresh()
+            self.status.config(
+                text="已载入 Git 跟踪清单，请检查授权范围。保存后生效，新增文件须重新导入。"
+            )
+        except (OSError, ValueError, Fault) as exc:
+            self.error(exc)
+
     def add(self, mode):
         if not self.root:
             self.pick()
@@ -156,7 +180,11 @@ class WorkspaceWindow:
         try:
             for path in selected:
                 key = ws.path_name(Path(path).relative_to(self.root).as_posix())
-                read_input(Path(self.root) / key, max_bytes=ws.BUDGET)
+                ws.read_project_file(Path(self.root) / key)
+                if mode == "editable" and (
+                    ws.is_asset(key) or Path(key).name in ws.SPECIAL
+                ):
+                    raise Fault("workspace_readonly")
                 if mode == "editable" and ws.is_test(key):
                     raise Fault("workspace_tests")
                 updated[key] = mode
@@ -172,20 +200,22 @@ class WorkspaceWindow:
 
     def refresh(self):
         self.path.config(
-            text=(self.root if len(self.root) < 68 else "…" + self.root[-66:])
+            text=(self.root if len(self.root) < 45 else "…" + self.root[-43:])
             or "选择一个本地项目，再指定可修改和只读的文件"
         )
         self.tree.delete(*self.tree.get_children())
         self.contents = {}
-        total = 0
+        total = assets = 0
         for key, mode in self.files.items():
             try:
-                text = read_input(
-                    Path(self.root) / ws.path_name(key), max_bytes=ws.BUDGET
-                )
+                text = ws.read_project_file(Path(self.root) / ws.path_name(key))
                 self.contents[key] = text
-                size = len(text.encode())
-                total += size
+                if isinstance(text, bytes):
+                    size = len(text)
+                    assets += size
+                else:
+                    size = len(text.encode())
+                    total += size
             except (OSError, ValueError, Fault):
                 size = "不可读取"
             edit = mode == "editable"
@@ -193,11 +223,15 @@ class WorkspaceWindow:
                 "",
                 "end",
                 iid=key,
-                values=("  " + key, "可修改" if edit else "只读", size),
+                values=(
+                    "  " + key,
+                    "可修改" if edit else ("本地资源" if ws.is_asset(key) else "只读"),
+                    size,
+                ),
                 tags=("active" if edit else "good",),
             )
         self.count.config(
-            text=f"共享清单    {len(self.files)} / 32    ·    {total:,} / 192,000 字节"
+            text=f"{len(self.files)} / {ws.LIMIT} 项   ·   文本 {total / 1000:.1f} / {ws.BUDGET // 1000} KB   ·   资源 {assets / 1048576:.2f} / {ws.ASSET_BUDGET // 1048576} MiB"
         )
         if self.files:
             self.tree.selection_set(next(iter(self.files)))
@@ -208,6 +242,13 @@ class WorkspaceWindow:
 
     def display(self):
         keys = self.tree.selection()
+        if keys and isinstance(self.contents.get(keys[0]), bytes):
+            info = ws.asset_info(self.contents[keys[0]])
+            replace_text(
+                self.preview,
+                f"本地只读资源  ·  {keys[0]}\n\n接力副本保留原文件。仅向模型发送相对路径、大小和校验值。\n\n{info['bytes']:,} 字节\nSHA-256  {info['sha256']}",
+            )
+            return
         replace_text(
             self.preview,
             self.contents.get(keys[0], "文件不可用，请重新选择。")
@@ -236,7 +277,7 @@ class WorkspaceWindow:
             )
             if not messagebox.askyesno(
                 "确认工作环境接力",
-                f"{self.root}\n\n可修改 {len(cfg['editable'])} 个文件，只读 {len(cfg['reference'])} 个文件。\n每次接力都将所选文件的最新内容及待合入改动交给接手方，包含连续接力。{note}\n\n文件与结果以明文保存在本机。更换范围会重置待合入的版本。确认保存？",
+                f"{self.root}\n\n可修改 {len(cfg['editable'])} 个文件，只读 {len(cfg['reference'])} 个文件。\n每次接力都将所选文本文件的最新内容及待合入改动交给接手方，包含连续接力。PNG 和 ICO 仅共享路径、大小和校验值。{note}\n\n大型项目发往 Gemini 时将分批交接，可能消耗更多额度。文件与结果以明文保存在本机。更换范围会重置待合入的版本。确认保存？",
                 parent=self.win,
             ):
                 return

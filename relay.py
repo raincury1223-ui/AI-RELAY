@@ -7,6 +7,7 @@ import json
 import os
 import re
 import stat
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -42,7 +43,7 @@ SECRET = re.compile(
     r"|bearer\s+(?!<)[^\s\"']{6,}"
     r'|(?:password|passwd|secret|api[_-]?key|access[_-]?token|cookie|authorization)["\x27]?\s*[:=]\s*'
     r'(?!["\x27]{2}|(?:None|null|nil|undefined|True|False|true|false|str|int|bytes|Optional\b)(?:[\s,;)\]}]|$)'
-    r"|(?:os\.(?:getenv|environ)|process\.env|env\.|input\(|getpass|config\b|settings\b|args\b|kwargs\b|self\.)"
+    r"|(?:re\.compile\(|os\.(?:getenv|environ)|process\.env|env\.|input\(|getpass|config\b|settings\b|args\b|kwargs\b|self\.)"
     r'|["\x27]?(?:<[^>\s]+>|\*{3,}|YOUR_[A-Z0-9_]+|changeme|placeholder|example|dummy|todo|redacted)["\x27]?(?:[\s,;)\]}]|$))'
     r'["\x27]?[^\s"\x27,;)\]}]{4,}'
     r"|://[^/:\s]+:[^/@\s]+@"
@@ -88,14 +89,26 @@ def _is_link(path):
     return bool(reparse and (attrs & reparse))
 
 
-def read_input(p, max_bytes=DEFAULT_MAX_BYTES):
+def checked_path(p, max_bytes):
     p = Path(p).absolute()
-    filename(p.name)
+    if ".." in p.parts:
+        raise Fault("path")
+    # The isolated test interpreter cannot stat the parent of its OS-provided
+    # TempState. Only that interpreter sets this trusted temporary root.
+    boundary = getattr(sys, "_relay_test_temp", None)
     for a in [p] + list(p.parents):
         if _is_link(a):
             raise Fault("link")
+        if boundary is not None and a == boundary:
+            break
     if not p.is_file() or p.stat().st_nlink != 1 or p.stat().st_size > max_bytes:
         raise Fault("input")
+    return p
+
+
+def read_input(p, max_bytes=DEFAULT_MAX_BYTES):
+    filename(Path(p).name)
+    p = checked_path(p, max_bytes)
     return check(p.read_text(encoding="utf-8-sig"), max_bytes=max_bytes)
 
 

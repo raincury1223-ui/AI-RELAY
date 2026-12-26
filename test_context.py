@@ -13,7 +13,7 @@ import relay
 from relay import Fault, encode, load, write
 from test_automation import tk
 from test_desktop import Mock
-from test_relay import task
+from test_relay import fake_bearer, task
 
 
 def history(n):
@@ -57,12 +57,12 @@ class Context(unittest.TestCase):
         )
 
     def test_secret_filter_for_older_text_and_notes(self):
-        rows = [("user", "Bearer abcdefghi")] + history(6)
+        rows = [("user", fake_bearer())] + history(6)
         self.assertNotIn("Bearer", hc.build(rows).prompt)
         with self.assertRaisesRegex(Fault, "sensitive"):
             hc.build(rows, "long")
         with self.assertRaisesRegex(Fault, "sensitive"):
-            hc.build(history(1), pinned="Bearer abcdefghi")
+            hc.build(history(1), pinned=fake_bearer())
         with self.assertRaisesRegex(Fault, "size"):
             hc.build(history(1), pinned="字" * 1366)
         with self.assertRaisesRegex(Fault, "profile"):

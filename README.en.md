@@ -92,7 +92,7 @@ Select a chat, open **Handoff context (接力上下文)**, choose a history rang
 
 - User and assistant messages count separately. AI Relay reads the chat again before dispatch, reserves space for the latest user request, then adds whole messages. It stops if the request alone exceeds the limit, the selected text triggers sensitive-data checks or the turn has changed.
 - A **pinned note** of up to 4,096 bytes is stored locally in plaintext and included at every handoff. Use it for project goals or terminology. A separate checkpoint of up to 4,096 bytes is included only for the matching turn.
-- One KB means 1,000 UTF-8 bytes. Available history, serialization overhead and the 262,144-byte total prompt limit may reduce the message count. Provider context windows and quotas still apply.
+- One KB means 1,000 UTF-8 bytes. Available history, serialization overhead and the request budget may reduce the message count. The limit is 262,144 bytes for chat alone and 1,048,576 bytes with a bound workspace. Provider context windows and quotas still apply.
 
 If the Gemini log marks the latest user request as truncated, dispatch stops. During continuous handoff, AI Relay can restore a clipped first reply from its local receipt when the chat ID, prefix and suffix match.
 
@@ -102,13 +102,16 @@ Desktop handoff defaults to conversation text. Attachments and tool logs are exc
 
 If Codex finishes a currency formatter and runs out of quota, Gemini can add a total function. Codex can then pick up those changes on a later transfer, even before you merge them.
 
-1. In **Desktop chats**, select the original enabled chat and open **Workspace (工作环境)**. Pick the project root. Add editable source files and read-only tests or documentation. Both lists will be shared with the receiving provider.
+1. In **Desktop chats**, select the original enabled chat and open **Workspace (工作环境)**. Pick the project root. Select files manually or use **Import Git list (导入 Git 清单)** to load the currently tracked paths. Review the list before saving. New paths require another import. Untracked files and Git history are excluded.
 2. Optionally enable **Run unittest in a Windows container** and click **Save authorization (保存授权)**. Check the outgoing text and files in **Handoff context → Local preview**. Enable **Continuous handoff** separately to follow the receiving chat.
 3. At dispatch, AI Relay rereads the selected files on disk and includes pending edits that passed validation. The receiver returns full replacements. AI Relay validates them on a copy. Review **Diff and test results (差异与测试结果)** before selecting **Merge into project (合入项目)**. AI Relay checks for conflicting changes and backs up the affected files before writing them individually. If a multi-file merge stops midway, check the backup and the files already written.
 
 ![Workspace authorization and file preview](docs/images/workspace.png)
 
-- Select up to 32 existing UTF-8 files totaling 192,000 bytes. The full request limit is 262,144 bytes. Complete files and the latest user request take priority over older messages. AI Relay does not scan the repository, create new source files, transfer a terminal or virtual environment, or execute commands supplied by the model.
+- Select up to 128 files with 768,000 bytes of UTF-8 text. Complete files and the latest user request take priority over older messages. Requests exceeding the budget are blocked. AI Relay does not create new source files, transfer a terminal or virtual environment, or execute commands supplied by the model.
+- Both editable and read-only text are sent in full. Git import defaults tests, Markdown, docs and examples to read-only. `LICENSE` and `.gitignore` must be read-only. PNG and ICO resources have an additional 8 MiB budget. Local copies retain the original bytes for validation and testing. Models receive only the relative paths, sizes and SHA-256 digests of these assets. Unsupported paths, links or suspected credentials stop the import.
+- Automatic tests run only when the receiver proposes an actual change. AI Relay reports skipped GUI, process-tree and nested container tests that require the host. Run `python -B -m unittest discover -v` on the host for the complete suite.
+- Workspace requests to Gemini above 156,000 bytes are sent in batches in one new conversation. AI Relay checks the receipt for each batch before sending the next, then submits the development task. Missing receipts, a changed session ID or revoked authorization stop the transfer. This consumes additional time and quota. Provider context limits still apply.
 - Default checks cover file scope and applicable Python and JSON syntax. Optional tests run in a [Windows AppContainer](https://learn.microsoft.com/en-us/windows/win32/secauthz/implementing-an-appcontainer) with a temporary CPython runtime and standard library. Include read-only `test*.py` files discoverable by `unittest` and any necessary package files. Third-party dependencies are unavailable. The test process has a 20-second timeout, a 384 MiB memory limit and no network capabilities. Container errors, timeouts, failed tests and empty suites block merging. Always review generated code.
 - The binding applies only to this chat and its authorized chain. **Detach (解除绑定)** stops future file sharing. Snapshots, results, logs and backups remain in plaintext under `%LOCALAPPDATA%\AI-Relay\desktop\<chat>\workspaces\`. Review pending changes before replacing the scope.
 

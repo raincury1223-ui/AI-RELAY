@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import desktop as d
 from relay import Fault, write
+from test_relay import fake_bearer
 
 
 class Mock:
@@ -75,7 +76,7 @@ class Desktop(unittest.TestCase):
 
     def test_sensitive_checkpoint_blocks_dispatch(self):
         from relay import encode
-        write(self.folder / "checkpoint.json", encode({"turn":"second","note":"Bearer abcdefghijk"}))
+        write(self.folder / "checkpoint.json", encode({"turn":"second","note":fake_bearer()}))
         with self.assertRaisesRegex(Fault,"sensitive"):
             self.go()
         self.assertFalse(self.model.calls)
@@ -120,7 +121,7 @@ class Desktop(unittest.TestCase):
         )
 
     def test_secret(self):
-        self.turn = ("b", True, [("user", "Bearer abcdefghijk")])
+        self.turn = ("b", True, [("user", fake_bearer())])
         with self.assertRaisesRegex(Fault, "sensitive"):
             self.go()
         self.assertFalse(self.model.calls)
@@ -183,6 +184,7 @@ class Desktop(unittest.TestCase):
 
     def test_setup_desktop_status_and_unregister(self):
         import json
+
         import setup_desktop
 
         cfg = d.BASE / "hooks.json"

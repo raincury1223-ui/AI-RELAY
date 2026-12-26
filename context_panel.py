@@ -63,10 +63,14 @@ def describe(bundle):
     for role, text in bundle.messages:
         parts.append(("【用户】" if role == "user" else "【助手】") + "\n" + text)
     if bundle.project:
-        title += f"   ·   {len(bundle.project['files'])} 个文件"
+        title += f"   ·   {stats['workspace_files']} 个文件"
         for name, content in bundle.project["files"].items():
             mode = "可修改" if name in bundle.project["editable"] else "只读"
             parts.append(f"【{mode} · {name}】\n{content}")
+        for name, info in bundle.project.get("local_assets", {}).items():
+            parts.append(
+                f"【本地资源 · {name}】\n{info['bytes']:,} 字节    SHA-256  {info['sha256']}"
+            )
     return title, "\n\n".join(parts)
 
 
