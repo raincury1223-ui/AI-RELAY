@@ -92,6 +92,14 @@ class Desktop(unittest.TestCase):
             self.go()
         self.assertFalse(self.model.calls)
 
+    def test_sub_percent_exhaustion_confirmed(self):
+        self.model.left["codex"] = None
+        with self.assertRaisesRegex(Fault, "quota_unconfirmed"):
+            self.go()
+        self.model.left["codex"] = 0.008
+        self.assertEqual(self.go()["status"], "done")
+        self.assertEqual(len(self.model.calls), 1)
+
     def test_both_empty(self):
         self.model.left["gemini"] = 0
         with self.assertRaisesRegex(Fault, "target_limit"):

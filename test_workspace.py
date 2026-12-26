@@ -864,3 +864,105 @@ class Boundary(unittest.TestCase):
             dialog.win.destroy()
             app.chats.workspace_dialog().detach()
             self.assertNotIn("workspace", load(self.folder / "state.json"))
+
+    def test_structured_patches_and_rejections(self):
+        base = {"lib/value.py": "def calc(x):\n    y = x + 1\n    return y\n"}
+        summary, resolved = ws.parse(
+            encode(
+                {
+                    "summary": "更新返回值",
+                    "patches": {
+                        "lib/value.py": [
+                            {"search": "    y = x + 1\n", "replace": "    y = x + 10\n"}
+                        ]
+                    },
+                }
+            ),
+            ["lib/value.py"],
+            base,
+        )
+        self.assertEqual(summary, "更新返回值")
+        self.assertIn("y = x + 10", resolved["lib/value.py"])
+        # Ambiguous search string (appears twice) must be rejected
+        dup_base = {"lib/value.py": "a = 1\na = 1\n"}
+        with self.assertRaisesRegex(Fault, "workspace_response"):
+            ws.parse(
+                encode(
+                    {
+                        "summary": "ambiguous",
+                        "patches": {
+                            "lib/value.py": [{"search": "a = 1\n", "replace": "a = 2\n"}]
+                        },
+                    }
+                ),
+                ["lib/value.py"],
+                dup_base,
+            )
+        # Overlap between edits and patches on the same file must be rejected
+        with self.assertRaisesRegex(Fault, "workspace_response"):
+            ws.parse(
+                encode(
+                    {
+                        "summary": "overlap",
+                        "edits": {"lib/value.py": "a = 2\n"},
+                        "patches": {
+                            "lib/value.py": [
+                                {"search": "y = x + 1", "replace": "y = x + 2"}
+                            ]
+                        },
+                    }
+                ),
+                ["lib/value.py"],
+                base,
+            )
+        # Unauthorized file in patches must raise workspace_denied
+        with self.assertRaisesRegex(Fault, "workspace_denied"):
+            ws.parse(
+                encode(
+                    {
+                        "summary": "denied",
+                        "patches": {
+                            "test_value.py": [{"search": "x", "replace": "y"}]
+                        },
+                    }
+                ),
+                ["lib/value.py"],
+                base,
+            )
+
+    def test_changed_scope_narrows_to_modified_modules_and_imports(self):
+        import shutil
+        import subprocess
+
+        git = shutil.which("git")
+        if not git:
+            self.skipTest("No git")
+        repo = self.base / "git-changed"
+        repo.mkdir()
+        write(repo / "helper.py", "OFFSET = 5\n")
+        write(repo / "core.py", "import helper\ndef run(v):\n    return v + helper.OFFSET\n")
+        write(repo / "unrelated.py", "UNRELATED = True\n")
+        write(
+            repo / "test_core.py",
+            "import unittest, core\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(core.run(2), 7)\n",
+        )
+        write(
+            repo / "test_unrelated.py",
+            "import unittest, unrelated\nclass U(unittest.TestCase):\n    def test_u(self):\n        self.assertTrue(unrelated.UNRELATED)\n",
+        )
+        for cmd in (
+            ["init"],
+            ["config", "user.email", "test@example.com"],
+            ["config", "user.name", "Tester"],
+            ["add", "."],
+            ["commit", "-m", "init"],
+        ):
+            subprocess.run([git, *cmd], cwd=repo, check=True, capture_output=True)
+        # Modify only core.py
+        write(repo / "core.py", "import helper\ndef run(v):\n    return v + helper.OFFSET + 1\n")
+        cfg = ws.changed_scope(repo, tests=True)
+        self.assertEqual(cfg["editable"], ["core.py"])
+        self.assertIn("helper.py", cfg["reference"])
+        self.assertIn("test_core.py", cfg["reference"])
+        self.assertNotIn("unrelated.py", cfg["editable"] + cfg["reference"])
+        self.assertNotIn("test_unrelated.py", cfg["reference"])

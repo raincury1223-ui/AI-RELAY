@@ -13,6 +13,7 @@ from tkinter import filedialog, messagebox
 
 from activity import Activity
 from chat_panel import FALLBACK_ERRORS, Chats, fallback_dialog
+from engines import CODEX_EFFORTS, GEMINI_MODELS
 from project_panel import ProjectWindow
 from relay import (
     HOME,
@@ -21,6 +22,7 @@ from relay import (
     create,
     encode,
     exclusive,
+    filename,
     health,
     load,
     move_run,
@@ -130,6 +132,41 @@ def engine_name(name):
     if name == "fallback":
         return "第三方"
     return "自动" if name == "auto" else name.title()
+
+
+OUTPUTS = (
+    "result.md",
+    "result.txt",
+    "report.md",
+    "summary.md",
+    "notes.txt",
+    "result.csv",
+    "result.json",
+    "main.py",
+    "analysis.py",
+    "index.html",
+    "style.css",
+    "app.js",
+    "main.tex",
+    "result.sql",
+    "result.yaml",
+    "result.xml",
+    "result.cpp",
+    "main.go",
+    "main.rs",
+    "Main.java",
+)
+
+
+def output_names(files):
+    values = []
+    for name in files:
+        p = Path(name)
+        try:
+            values.append(filename(p.stem + "-result" + p.suffix))
+        except Fault:
+            continue
+    return list(dict.fromkeys([*values, *OUTPUTS, *files]))
 
 
 class Panel:
@@ -246,6 +283,17 @@ class Panel:
             combo(line, ["64 KB", "128 KB", "256 KB", "512 KB"], 7, 2), 0
         )
         self.budget.bind("<<ComboboxSelected>>", lambda e: self.consent.set(False))
+        line2 = row(options, (9, 0))
+        left(label(line2, "Codex 推理", 14, MUTED))
+        self.effort = left(combo(line2, ["自动", *CODEX_EFFORTS], 7, 0), 12)
+        self.effort.bind("<<ComboboxSelected>>", lambda e: self.consent.set(False))
+        left(label(line2, "Gemini 模型", 14, MUTED), 6)
+        self.gemini_model = left(combo(line2, ["默认", *GEMINI_MODELS], 22, 0), 0)
+        self.gemini_model.config(state="normal")
+        self.gemini_model.bind(
+            "<<ComboboxSelected>>", lambda e: self.consent.set(False)
+        )
+        self.gemini_model.bind("<KeyRelease>", lambda e: self.consent.set(False))
 
         main = card(new, expand=True)
         line = row(main, (0, 8))
@@ -268,9 +316,11 @@ class Panel:
         label(tail, "最终必须包含   ·   可选，用 | 分隔", 14, MUTED).grid(
             row=0, column=1, sticky="w", pady=(0, 7)
         )
-        self.filename = entry(tail)
-        self.filename.insert(0, "result.md")
-        self.filename.grid(row=1, column=0, sticky="ew", padx=(0, 18), ipady=7)
+        self.filename = combo(tail, output_names({}), 18)
+        self.filename.config(state="normal", height=10)
+        self.filename.bind("<<ComboboxSelected>>", lambda e: self.consent.set(False))
+        self.filename.bind("<KeyRelease>", lambda e: self.consent.set(False))
+        self.filename.grid(row=1, column=0, sticky="ew", padx=(0, 18), ipady=6)
         self.required = entry(tail)
         self.required.grid(row=1, column=1, sticky="ew", ipady=7)
         line = row(main, (16, 8))
@@ -359,8 +409,7 @@ class Panel:
 
     def example(self):
         self.clear()
-        self.filename.delete(0, "end")
-        self.filename.insert(0, "result.md")
+        self.filename.set("result.md")
         self.goal.delete(0, "end")
         self.goal.insert(0, "为一次课堂展示准备一份中文说明")
         self.steps.delete("1.0", "end")
@@ -378,6 +427,10 @@ class Panel:
 
     def clear(self):
         self.set_fallback(None)
+        self.effort.current(0)
+        self.gemini_model.set("默认")
+        self.filename.configure(values=output_names({}))
+        self.filename.set("result.md")
         self.files = {}
         self.chosen.config(text="可选  ·  UTF-8 文本或代码")
         self.consent.set(False)
@@ -401,6 +454,9 @@ class Panel:
         if not items:
             return self.clear()
         self.files = items
+        self.filename.configure(values=output_names(items))
+        if self.filename.get() in ("", "result.md"):
+            self.filename.current(0)
         self.consent.set(False)
         self.clear_btn.config(state="normal")
         self.chosen.config(text=f"{len(items)} 个文件  ·  " + ", ".join(items)[:16])
@@ -424,7 +480,7 @@ class Panel:
             required = [s.strip() for s in self.required.get().split("|") if s.strip()]
             if required:
                 steps[-1]["contains"] = required
-        return dict(
+        spec = dict(
             first=("auto", "codex", "gemini")[self.first.current()],
             threshold=int(self.threshold.get().rstrip("%")) / 100,
             max_handoffs=self.limit.current(),
@@ -435,6 +491,12 @@ class Panel:
             inputs=self.files,
             steps=steps,
         )
+        if self.effort.current() > 0:
+            spec["codex_effort"] = self.effort.get().strip()
+        gem = self.gemini_model.get().strip()
+        if gem and gem != "默认":
+            spec["gemini_model"] = gem
+        return spec
 
     def export_json(self):
         try:

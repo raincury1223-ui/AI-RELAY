@@ -54,8 +54,29 @@ def agy_fault(text):
     return Fault(classify_error(text))
 
 
+CODEX_EFFORTS = ("low", "medium", "high")
+GEMINI_MODELS = (
+    "gemini-4-neon-high",
+    "gemini-4-carbon-high",
+    "gemini-4-hydrogen",
+)
+
+
 def default_gemini_model():
     return os.environ.get("AI_RELAY_GEMINI_MODEL", "").strip() or "gemini-4-neon-high"
+
+
+def default_codex_effort(prompt="", effort=None):
+    if effort in CODEX_EFFORTS:
+        return effort
+    env = os.environ.get("AI_RELAY_CODEX_EFFORT", "").strip().lower()
+    if env in CODEX_EFFORTS:
+        return env
+    if isinstance(prompt, str) and prompt.lstrip().startswith(
+        "AI Relay workspace handoff"
+    ):
+        return "medium"
+    return "low"
 
 
 def binary(name):
@@ -169,7 +190,9 @@ def codex_probe(cwd, action=None):
         return windows
 
 
-def codex_step(prompt, cwd, timeout, conversation=False, *, resume=None):
+def codex_step(
+    prompt, cwd, timeout, conversation=False, *, resume=None, images=(), effort=None
+):
     args = [
         binary("codex"),
         "exec",
@@ -184,7 +207,7 @@ def codex_step(prompt, cwd, timeout, conversation=False, *, resume=None):
         "disabled",
         "--json",
         "--effort",
-        "low",
+        default_codex_effort(prompt, effort),
         "--disable",
         "shell_tool",
         "--disable",
@@ -208,6 +231,14 @@ def codex_step(prompt, cwd, timeout, conversation=False, *, resume=None):
         args.remove("--no-subagents")
         args.remove("--no-read-memories")
         args[-1:] = ["resume", resume, "-"]
+    if images:
+        if resume or not conversation:
+            raise Fault("attachment")
+        for index, data in enumerate(images):
+            path = Path(cwd) / f"attachment-{index + 1}.png"
+            with path.open("xb") as f:
+                f.write(data)
+            args[-1:-1] = ["--image", str(path)]
     code, out, err = run(args, cwd, prompt.encode(), timeout)
     answer = None
     thread_id = None
@@ -352,8 +383,9 @@ class Fallback:
 
 
 class Engines:
-    def __init__(self, model=None):
+    def __init__(self, model=None, effort=None):
         self.model = default_gemini_model() if model is None else model
+        self.effort = effort
 
     def probe(self, name, cwd):
         if name == "codex":
@@ -402,9 +434,19 @@ class Engines:
             session = ident
         return session, answer
 
-    def run_step(self, name, prompt, cwd, timeout, conversation=False, *, resume=None):
+    def run_step(
+        self, name, prompt, cwd, timeout, conversation=False, *, resume=None, images=()
+    ):
         if name == "codex":
-            return codex_step(prompt, cwd, timeout, conversation, resume=resume)
+            return codex_step(
+                prompt,
+                cwd,
+                timeout,
+                conversation,
+                resume=resume,
+                images=images,
+                effort=self.effort,
+            )
         from agy_adapter import parse_result
 
         args = agy() + [

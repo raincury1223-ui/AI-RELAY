@@ -420,11 +420,55 @@ class Tests(unittest.TestCase):
                     ],
                 )
             )
-        validate(dict(task(), max_bytes=128000, gemini_model="gemini-4-hydrogen"))
+        validate(
+            dict(
+                task(),
+                max_bytes=128000,
+                gemini_model="gemini-4-hydrogen",
+                codex_effort="medium",
+            )
+        )
         with self.assertRaisesRegex(Fault, "limits"):
             validate(dict(task(), max_bytes=512))
         with self.assertRaisesRegex(Fault, "task"):
             validate(dict(task(), gemini_model="bad model/name"))
+        with self.assertRaisesRegex(Fault, "task"):
+            validate(dict(task(), codex_effort="turbo"))
+
+    def test_codex_effort_auto_escalation_and_override(self):
+        self.assertEqual(engines.default_codex_effort("plain text prompt"), "low")
+        self.assertEqual(
+            engines.default_codex_effort("AI Relay workspace handoff (v1).\n{}"),
+            "medium",
+        )
+        self.assertEqual(
+            engines.default_codex_effort("plain text", effort="high"), "high"
+        )
+        with mock.patch.dict(os.environ, {"AI_RELAY_CODEX_EFFORT": "high"}):
+            self.assertEqual(engines.default_codex_effort("plain text"), "high")
+        captured = []
+
+        def fake_run(args, cwd, stdin=b"", timeout=30):
+            captured.append(list(args))
+            out = (
+                '{"type":"thread.started","thread_id":"01a2a3a0-42d7-7a11-8888-111122223333"}\n'
+                '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}\n'
+                '{"type":"turn.completed"}\n'
+            )
+            return 0, out, ""
+
+        with (
+            mock.patch("engines.binary", return_value="codex"),
+            mock.patch("engines.run", side_effect=fake_run),
+        ):
+            eng = engines.Engines()
+            eng.run_step("codex", "regular chat", self.base, 60)
+            eng.run_step(
+                "codex", "AI Relay workspace handoff (v1).\n{}", self.base, 60
+            )
+            engines.Engines(effort="high").run_step("codex", "regular", self.base, 60)
+        efforts = [cmd[cmd.index("--effort") + 1] for cmd in captured]
+        self.assertEqual(efforts, ["low", "medium", "high"])
 
     def test_env_overrides_and_invalid_probe_json(self):
         fake_bin = self.base / "fake_codex"

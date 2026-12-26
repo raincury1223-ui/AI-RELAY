@@ -190,6 +190,13 @@ def validate(t):
         or not MODEL_NAME.fullmatch(t["gemini_model"])
     ):
         raise Fault("task")
+    if "codex_effort" in t and t["codex_effort"] not in (
+        "auto",
+        "low",
+        "medium",
+        "high",
+    ):
+        raise Fault("task")
     max_bytes = _task_max_bytes(t)
     if not isinstance(t.get("inputs"), dict):
         raise Fault("inputs")
@@ -478,8 +485,12 @@ class Relay:
         s = self.s
         t = self.t
         max_bytes = _task_max_bytes(t)
-        if self._default_engines and "gemini_model" in t:
-            self.engines = Engines(model=t["gemini_model"])
+        if self._default_engines and ("gemini_model" in t or "codex_effort" in t):
+            eff = t.get("codex_effort")
+            self.engines = Engines(
+                model=t.get("gemini_model"),
+                effort=None if eff in (None, "auto") else eff,
+            )
         if sha(encode(t)) != s["task"] or len(s["accepted"]) != s["step"]:
             raise Fault("changed")
         self.files = t["inputs"].copy()

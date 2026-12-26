@@ -115,7 +115,7 @@ class Routing(unittest.TestCase):
         self.assertEqual(self.fake.run_step.call_count, 3)
 
     def test_repair_never_retries_sensitive_output(self):
-        self.fake.outcomes = [encode({"content":fake_bearer()})]
+        self.fake.outcomes = [encode({"content": fake_bearer()})]
         self.assertEqual(self.run_task()["reason"], "sensitive")
         self.assertEqual(len(self.fake.calls), 1)
 
@@ -218,6 +218,23 @@ class Dashboard(unittest.TestCase):
         ):
             app = panel.Panel(root, offline=True)
             try:
+                self.assertEqual(app.filename.winfo_class(), "TCombobox")
+                self.assertIn("report.md", app.filename["values"])
+                app.set_files({"case.csv": "v\n1"})
+                self.assertEqual(app.filename.get(), "case-result.csv")
+                self.assertIn("case.csv", app.filename["values"])
+                app.example()
+                self.assertNotIn("codex_effort", app.task())
+                self.assertNotIn("gemini_model", app.task())
+                app.effort.set("medium")
+                app.gemini_model.set("gemini-4-carbon-high")
+                configured = app.task()
+                self.assertEqual(configured["codex_effort"], "medium")
+                self.assertEqual(configured["gemini_model"], "gemini-4-carbon-high")
+                app.example()
+                self.assertEqual(app.filename.get(), "result.md")
+                app.filename.set("report.md")
+                self.assertEqual(app.task()["steps"][0]["file"], "report.md")
                 app.example()
                 app.threshold.set("20%")
                 app.limit.current(2)

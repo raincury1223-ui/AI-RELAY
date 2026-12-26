@@ -46,7 +46,7 @@ The sidebar queries each provider separately and shows the lowest remaining frac
 
 ### Managed tasks
 
-1. Open **New task (新建任务)** and click **Load example (填入示例)**, enter steps manually (optionally prefixing a line with `[filename.ext]` to target a different file for that step), click **Export JSON (导出 JSON)** to save a template, or click **Import JSON task (导入 JSON 任务)** to load a multi-file pipeline such as [`examples/kinetics_pipeline.json`](examples/kinetics_pipeline.json). You can attach UTF-8 text or code files.
+1. Open **New task (新建任务)** and click **Load example (填入示例)**, enter steps manually (optionally prefixing a line with `[filename.ext]` to target a different file for that step), click **Export JSON (导出 JSON)** to save a template, or click **Import JSON task (导入 JSON 任务)** to load a multi-file pipeline such as [`examples/kinetics_pipeline.json`](examples/kinetics_pipeline.json). You can attach UTF-8 text or code files; the **Output file** combobox offers common filenames and automatically prepends `<stem>-result.<ext>` suggestions when input files are attached.
 2. Under **Required in final output (最终必须包含)**, enter terms to check, separated by `|`. Confirm that both providers may process the selected text and click **Start (开始托管)**.
 3. Under **Tasks and results (任务与结果)**, filter by goal, ID or status. **Preview snapshots (预览快照)** lets you read and copy any verified step. Click **View results (查看结果)** to open the output folder. Review the files before merging them into your project.
 
@@ -62,6 +62,8 @@ Use **Project files (项目资料)** to review or remove selected UTF-8 files, i
 | Threshold | `"threshold": 0.1` | Switch between steps when the current provider is at or below 10% and the other is above 10%. |
 | Handoff limit | `"max_handoffs": 4` | Choose 0–16. A required switch beyond the limit pauses the task. |
 | Retry invalid output | `"auto_repair": true` | Off by default. Allows one additional attempt per step after a format or validation failure. This uses quota. |
+| Codex reasoning | `"codex_effort": "medium"` | Automatic by default (`low` for regular text, automatically escalated to `medium` for workspace code and test repairs). Override via `low` / `medium` / `high` or `AI_RELAY_CODEX_EFFORT`. |
+| Gemini model | `"gemini_model": "gemini-4-neon-high"` | Uses `AI_RELAY_GEMINI_MODEL` (`gemini-4-neon-high` by default), or pick/enter any model ID supported by `agy models` in the dashboard. |
 
 If neither provider has a confirmed positive fraction at automatic selection, AI Relay waits by default when both are exhausted and otherwise pauses. Retries start from the last accepted inputs. Rejected drafts stay local. When enabled, this option includes `contains`, `not_contains` and `min_chars` in the request. The `exact` and `regex` checks stay local.
 
@@ -71,7 +73,7 @@ AI Relay checks quota between steps. If quota runs out mid-step, the other provi
 
 ### Desktop chats
 
-In **Desktop chats (桌面聊天)**, select a conversation, click **Enable automatic handoff (开启自动接力)**, and confirm what you want to share. The switch is off by default. By default, a new turn must fail due to subscription exhaustion, the quota check must confirm exhaustion, and the other provider must have quota available.
+In **Desktop chats (桌面聊天)**, select a conversation, click **Enable automatic handoff (开启自动接力)**, and confirm what you want to share. The switch is off by default. By default, a new turn must fail due to subscription exhaustion, the fresh quota check must confirm exhaustion (allowing `<= 1%` sub-percent residual rounding after an explicit quota failure, while third-party fallback still requires strict zero on both providers), and the other provider must have quota available.
 
 Search by title or ID, or check **Enabled only (只看已开启)**. Enabled chats stay at the top, even when no longer in the recent list. The visible chat page refreshes the list every minute.
 
@@ -83,6 +85,7 @@ Select a chat, open **Handoff context (接力上下文)**, choose a history rang
 
 - **Long-term memory (长期记忆)** uses keywords to extract goals, decisions, requirements and next steps from user messages. It stores up to 16 lines and 4,096 bytes in local plaintext and includes them with each handoff. It may miss constraints or retain outdated ones. Turn it off and save to clear the excerpts. Pin important instructions manually.
 - **Continuous handoff (连续接力)** saves the selected messages and follows the receiving chat. Continue asking questions in that new chat. Another handoff requires a new user request interrupted by confirmed quota exhaustion and a readable local transcript. Monitoring pauses after four transfers. The original chat controls the chain. Turn this option off and save to clear the carried messages and return monitoring to the original chat.
+- **Latest-turn screenshots and attachments (接力最新回合的截图和附件)** is off by default. When enabled, AI Relay inspects up to four attachments (8 MiB total, 96 KB extracted document text) on the latest explicit user turn only: Codex receives metadata-stripped re-encoded PNG images, while Gemini receives local Windows OCR text; documents support UTF-8 text, `.docx` body paragraphs, and unencrypted `.pdf` files (up to 60 pages when `PyMuPDF` is installed). Files merely mentioned by path in desktop messages require explicit selection and SHA-256 pinning via **Approve documents (授权文档)** and must be re-approved if modified. Attachments never enter long-term memory, continuous-handoff carry caches, receipts, or third-party fallback requests.
 
 | History range | Maximum messages | Text budget |
 | --- | ---: | ---: |
@@ -98,15 +101,15 @@ Select a chat, open **Handoff context (接力上下文)**, choose a history rang
 
 If the Gemini log marks the latest user request as truncated, dispatch stops. During continuous handoff, AI Relay can restore a clipped first reply from its local receipt when the chat ID, prefix and suffix match.
 
-Desktop handoff defaults to conversation text. Attachments and tool logs are excluded. Project files require a separate opt-in. The receiving provider starts a separate conversation. The original window stays unchanged. Codex replies appear in Codex history and Gemini replies in Antigravity CLI history. Both are available in the dashboard.
+Desktop handoff defaults to conversation text. Latest-turn screenshots and documents require a separate opt-in under **Handoff context**, tool logs are excluded, and project source files require binding a **Workspace**. The receiving provider starts a separate conversation. The original window stays unchanged. Codex replies appear in Codex history and Gemini replies in Antigravity CLI history. Both are available in the dashboard.
 
 ### Workspace handoff
 
 If Codex finishes a currency formatter and runs out of quota, Gemini can add a total function. Codex can then pick up those changes on a later transfer, even before you merge them.
 
-1. In **Desktop chats**, select the original enabled chat and open **Workspace (工作环境)**. Pick the project root. Select files manually or use **Import Git list (导入 Git 清单)** to load the currently tracked paths. Review the list before saving. New paths require another import. Untracked files and Git history are excluded.
+1. In **Desktop chats**, select the original enabled chat and open **Workspace (工作环境)**. Pick the project root. Select files manually, use **Import Git list (导入 Git 清单)** to load all tracked paths, or use **Import changes & tests (导入变更与测试)** to narrow the scope to modified Git-tracked modules (or the latest commit when clean) plus matching `test*.py` files and local Python `import` dependencies. Review the list before saving. New paths require another import. Untracked files and Git history are excluded.
 2. Optionally enable **Run unittest in a Windows container** and click **Save authorization (保存授权)**. Check the outgoing text and files in **Handoff context → Local preview**. Enable **Continuous handoff** separately to follow the receiving chat.
-3. At dispatch, AI Relay rereads the selected files on disk and includes pending edits that passed validation. The receiver returns full replacements. AI Relay validates them on a copy. Review **Diff and test results (差异与测试结果)** before selecting **Merge selected (合入所选)**. AI Relay checks for conflicting changes and backs up the affected files before writing them individually. If a multi-file merge stops midway, check the backup and the files already written.
+3. At dispatch, AI Relay rereads the selected files on disk and includes pending edits that passed validation. The receiver can return full file replacements (`edits`) or unique exact search/replace hunks (`patches`) for existing editable files. AI Relay validates them on a copy. Review **Diff and test results (差异与测试结果)** before selecting **Merge selected (合入所选)**. AI Relay checks for conflicting changes and backs up the affected files before writing them individually. If a multi-file merge stops midway, check the backup and the files already written.
 
 ![Workspace authorization and file preview](docs/images/workspace.png)
 
@@ -168,7 +171,7 @@ Run `python -B desktop_check.py --chain` for a Codex → Gemini → Codex round 
 
 Offline tests cover quota detection, duplicate dispatches, checkpoint recovery, archiving and Windows process management. Running `live_check.py` or `desktop_check.py` uses quota and creates test conversations.
 
-The optional `python -B desktop_check.py --long-context` makes one real request to each provider. It uses 95 synthetic messages (about 104 KB with whitespace padding) and a simulated outage to check transmission and retrieval of a fact from the first message together with a pinned note.
+The optional `python -B desktop_check.py --long-context` makes one real request to each provider. It uses 95 synthetic messages (about 104 KB with whitespace padding) and a simulated outage to check transmission and retrieval of a fact from the first message together with a pinned note. When `PyMuPDF` is installed locally, `python -B desktop_check.py --attachments` verifies real receiving CLI calls in both directions using temporary synthetic screenshot (native PNG to Codex, local Windows OCR to Gemini) and approved document fixtures.
 
 <details>
 <summary>Submit a two-step calculation from the command line</summary>

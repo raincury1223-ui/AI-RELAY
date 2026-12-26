@@ -30,6 +30,7 @@ from ui import (
 )
 
 ERRORS = {
+    "workspace_changes": "未发现可导入的 Git 源码变更，请改用「导入 Git 清单」或手动选择。",
     "workspace_new": "仅可预留项目根目录下的新 Python 模块名，例如 pricing.py，不能是测试或启动脚本。",
     "workspace_subset": "所选组合未通过复测，未写入。请在副本目录查看 selection.txt。",
     "workspace_ack": "Gemini 未确认收到完整分段，已暂停。",
@@ -117,6 +118,7 @@ class WorkspaceWindow:
         line = row(top)
         left(button(line, "选择项目目录", self.pick))
         right(button(line, "导入 Git 清单", self.import_git), 0)
+        right(button(line, "导入变更与测试", self.import_changed), 8)
         self.path = left(label(line, "", 14, INK, True))
         line = row(top, (10, 0))
         left(button(line, "添加可改文件", lambda: self.add("editable")))
@@ -168,6 +170,24 @@ class WorkspaceWindow:
             self.root = value
             self.files = {}
             self.refresh()
+
+    def import_changed(self):
+        if not self.root:
+            self.pick()
+        if not self.root:
+            return
+        try:
+            cfg = ws.changed_scope(self.root, self.tests.get())
+            ws.snapshot(cfg)
+            self.files = {
+                name: mode for mode in ("editable", "reference") for name in cfg[mode]
+            }
+            self.refresh()
+            self.status.config(
+                text="已按 Git 变更与关联单测收敛清单，请检查授权范围并保存后生效。"
+            )
+        except (OSError, ValueError, Fault) as exc:
+            self.error(exc)
 
     def import_git(self):
         if not self.root:

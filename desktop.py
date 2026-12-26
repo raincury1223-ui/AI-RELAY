@@ -10,6 +10,7 @@ import time
 import uuid
 from pathlib import Path
 
+import attachments
 import handoff_context as hc
 import workspace
 from engines import Engines, Fallback, codex_probe, fallback_endpoint
@@ -30,6 +31,7 @@ BASE = HOME / "desktop"
 BRAIN = Path.home() / ".gemini/antigravity/brain"
 CLI_BRAIN = Path.home() / ".gemini/antigravity-cli/brain"
 MAX_HOPS = 4
+EXHAUSTED_EPSILON = 0.01
 TRUNCATION = re.compile(r"\n<truncated \d+ bytes>\n")
 NAMES = {"codex": "Codex", "gemini": "Gemini"}
 OTHER = {"codex": "gemini", "gemini": "codex"}
@@ -186,21 +188,16 @@ def codex_snapshot(ident, profile=hc.DEFAULT):
     for turn in reversed(turns):
         items = turn.get("items", [])
         users = [item for item in items if item.get("type") == "userMessage"]
-        if any(
-            any(x.get("type") != "text" for x in u.get("content", [])) for u in users
-        ):
-            if turn is latest:
-                raise Fault("attachment")
-            continue
-        if not users or not any(
-            x.get("text", "").strip() for x in users[-1].get("content", [])
+        if (
+            not users
+            or not attachments.codex_user(users[-1].get("content", [])).strip()
         ):
             if turn is latest:
                 raise Fault("context")
             continue
         for item in items:
             if item.get("type") == "userMessage":
-                messages.append(("user", "\n".join(x["text"] for x in item["content"])))
+                messages.append(("user", attachments.codex_user(item["content"])))
             elif item.get("type") == "agentMessage" and item.get("text"):
                 messages.append(("assistant", item["text"]))
     return latest["id"], failed, messages
@@ -236,7 +233,14 @@ def gemini_snapshot(ident, folder, profile=hc.DEFAULT, window_mb=None):
         kind = row.get("type")
         if kind == "USER_INPUT" and row.get("source") == "USER_EXPLICIT":
             last = str(row["step_index"])
-            messages.append(("user", gemini_user(row.get("content", ""))))
+            messages.append(
+                (
+                    "user",
+                    attachments.gemini_message(
+                        gemini_user(row.get("content", "")), row, p.parents[2]
+                    ),
+                )
+            )
         elif (
             kind == "PLANNER_RESPONSE"
             and row.get("status") == "DONE"
@@ -351,7 +355,17 @@ def record_stop(event):
     )
 
 
-def enable(source, ident, profile=hc.DEFAULT, pinned="", *, memory=False, follow=False):
+def enable(
+    source,
+    ident,
+    profile=hc.DEFAULT,
+    pinned="",
+    *,
+    memory=False,
+    follow=False,
+    share_files=False,
+    approved=None,
+):
     if linked_owner(source, ident):
         raise Fault("linked")
     hc.validate_options(profile, pinned)
@@ -371,6 +385,8 @@ def enable(source, ident, profile=hc.DEFAULT, pinned="", *, memory=False, follow
             status="watching",
             memory=memory is True,
             follow=follow is True,
+            share_files=share_files is True,
+            approved=approved or {} if share_files is True else {},
             profile=profile,
             pinned=pinned,
         )
@@ -383,7 +399,16 @@ def disable(source, ident):
 
 
 def configure(
-    source, ident, profile, pinned, expected_token, *, memory=None, follow=None
+    source,
+    ident,
+    profile,
+    pinned,
+    expected_token,
+    *,
+    memory=None,
+    follow=None,
+    share_files=None,
+    approved=None,
 ):
     """Change only an existing authorization. Do not replay or reset any turn."""
     hc.validate_options(profile, pinned)
@@ -401,6 +426,13 @@ def configure(
             state["memory"] = memory is True
             if not state["memory"]:
                 state.pop("notes", None)
+        if share_files is not None:
+            state["share_files"] = share_files is True
+            state["approved"] = (
+                (approved if approved is not None else state.get("approved", {}))
+                if share_files is True
+                else {}
+            )
         if follow is not None:
             state["follow"] = follow is True
             if not state["follow"]:
@@ -465,7 +497,17 @@ def history(state, messages):
     return result
 
 
-def preview(source, ident, profile, pinned, *, memory=False, follow=False):
+def preview(
+    source,
+    ident,
+    profile,
+    pinned,
+    *,
+    memory=False,
+    follow=False,
+    share_files=None,
+    approved=None,
+):
     hc.validate_options(profile, pinned)
     folder = path_for(source, ident)
     state = {}
@@ -480,6 +522,12 @@ def preview(source, ident, profile, pinned, *, memory=False, follow=False):
     if profile != state.get("profile", hc.DEFAULT):
         state.pop("carry", None)
     turn, _, messages = snapshot(source, ident, folder, profile)
+    messages = attachments.materialize(
+        messages,
+        state.get("share_files", False) if share_files is None else share_files,
+        state.get("approved", {}) if approved is None else approved,
+        OTHER[source],
+    )
     notes = hc.remember(state.get("notes", ""), messages, profile) if memory else ""
     return workspace.prepare(
         owner, state, history(state, messages), profile, pinned, folder, turn, notes
@@ -596,7 +644,15 @@ def continuation_prompt(folder, turn, messages, profile=hc.DEFAULT, pinned=""):
 
 
 def save_receipt(receipt, state):
-    local_only = {"fallback", "pinned", "notes", "carry", "pending_carry", "workspace"}
+    local_only = {
+        "fallback",
+        "pinned",
+        "notes",
+        "carry",
+        "pending_carry",
+        "workspace",
+        "approved",
+    }
     write(
         receipt,
         encode({key: value for key, value in state.items() if key not in local_only}),
@@ -657,7 +713,7 @@ def process(folder, engines=None, inspect=None, simulation=False):
             )
             if not simulation:
                 left, _ = health(engines.probe(source, cwd), time.time())
-                if left != 0:
+                if left is None or left > EXHAUSTED_EPSILON:
                     raise Fault("quota_unconfirmed")
             remaining, _ = health(engines.probe(target, cwd), time.time())
             fallback = None
@@ -685,6 +741,12 @@ def process(folder, engines=None, inspect=None, simulation=False):
                 return
             if current != folder and not has_followup(current_messages):
                 return
+            current_messages = attachments.materialize(
+                current_messages,
+                state.get("share_files") is True,
+                state.get("approved", {}),
+                "fallback" if fallback else target,
+            )
             notes = (
                 hc.remember(state.get("notes", ""), current_messages, profile)
                 if state.get("memory")
@@ -744,7 +806,12 @@ def process(folder, engines=None, inspect=None, simulation=False):
                     )
                 else:
                     new_id, result = engines.run_step(
-                        target, prompt, cwd, 240, conversation=True
+                        target,
+                        prompt,
+                        cwd,
+                        240,
+                        conversation=True,
+                        **({"images": bundle.images} if bundle.images else {}),
                     )
                 if (not fallback and not ID.fullmatch(new_id)) or not result.strip():
                     raise Fault("incomplete")
@@ -824,6 +891,7 @@ def version():
             (here / name).read_text(encoding="utf8")
             for name in (
                 "desktop.py",
+                "attachments.py",
                 "handoff_context.py",
                 "workspace.py",
                 "workspace_tests.py",

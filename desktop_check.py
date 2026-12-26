@@ -5,6 +5,7 @@ import json
 import tempfile
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 import desktop as d
 from engines import Engines
@@ -222,9 +223,165 @@ def chain():
         print("PASS Codex -> Gemini -> Codex (2 simulated interruptions)")
 
 
+def attachment_check():
+    """Synthetic source records, real receiving CLIs. Never use personal attachments."""
+    import contextlib
+
+    import pymupdf
+
+    import attachments
+    from relay import encode, load, write
+
+    routes = []
+    with (
+        tempfile.TemporaryDirectory(prefix="relay-media-") as tmp,
+        contextlib.ExitStack() as stack,
+    ):
+        root = Path(tmp)
+        stack.enter_context(patch.object(d, "BASE", root / "BASE"))
+        transcript = d.transcript
+        for source, target in d.OTHER.items():
+            print(source, "->", target, "attachment check", flush=True)
+            sid = str(uuid.uuid4())
+
+            def local_transcript(ident, sid=sid):
+                if ident == sid:
+                    return root / sid / ".system_generated/logs/transcript.jsonl"
+                return transcript(ident)
+
+            stack.enter_context(patch.object(d, "transcript", local_transcript))
+            folder = d.path_for(source, sid)
+            with patch.object(
+                d, "snapshot", return_value=("start", False, [("user", "begin")])
+            ):
+                d.enable(source, sid, share_files=True, follow=True)
+            directory = d.transcript(sid).parents[2] / ".user_uploaded"
+            directory.mkdir(parents=True)
+            screen = directory / "screen.png"
+            note = directory / "note.txt"
+            token = str(100000 + uuid.uuid4().int % 900000)
+            word = uuid.uuid4().hex[:8].upper()
+            with pymupdf.open() as doc:
+                page = doc.new_page(width=540, height=210)
+                page.draw_circle((100, 105), 65, color=(0, 0, 1), fill=(0, 0, 1))
+                page.insert_text((200, 130), token, fontsize=65)
+                page.get_pixmap().save(str(screen))
+            note.write_text("Document code = " + word, encoding="utf8")
+            question = "Give the six digits in the screenshot and the document code, separated by a single space. Output only those two codes."
+            if target == "codex":
+                question += " Also append the shape and color in English."
+            with contextlib.ExitStack() as test:
+                if source == "codex":
+                    text = f"# Files mentioned by the user:\n\nnote.txt: {note}\nscreen.png: {screen}\nImage attachment: true\n\n## My request:\n{question}"
+                    parts = [
+                        dict(type="text", text=text),
+                        dict(type="localImage", path=str(screen)),
+                    ]
+                    turn = dict(
+                        id="fixture",
+                        status="failed",
+                        error=dict(codexErrorInfo="usageLimitExceeded"),
+                        items=[dict(type="userMessage", content=parts)],
+                    )
+                    test.enter_context(
+                        patch.object(
+                            d,
+                            "rpc_call",
+                            lambda fn, turn=turn: fn(lambda *_: dict(data=[turn])),
+                        )
+                    )
+                    d.configure(
+                        source,
+                        sid,
+                        "standard",
+                        "",
+                        (folder / "enabled").read_text(),
+                        share_files=True,
+                        approved={str(note): attachments.approved_file(note)},
+                    )
+                else:
+                    path = d.transcript(sid)
+                    path.parent.mkdir(parents=True)
+                    users = dict(
+                        type="USER_INPUT",
+                        source="USER_EXPLICIT",
+                        content="<USER_REQUEST>" + question + "</USER_REQUEST>",
+                        step_index=1,
+                        media=[
+                            dict(uri=str(screen), mime_type="image/png"),
+                            dict(uri=str(note), mime_type="text/plain"),
+                        ],
+                    )
+                    end = dict(
+                        type="PLANNER_RESPONSE",
+                        source="MODEL",
+                        status="ERROR",
+                        content="weekly quota exhausted",
+                    )
+                    write(path, json.dumps(users) + "\n" + json.dumps(end) + "\n")
+                bundle = d.preview(source, sid, "standard", "", share_files=True)
+                if (
+                    word not in bundle.prompt
+                    or str(root) in bundle.prompt
+                    or (target == "codex") != (len(bundle.images) == 1)
+                    or (token in bundle.prompt) != (target == "gemini")
+                ):
+                    raise RuntimeError("attachment selection mismatch")
+                result = d.process(folder, simulation=True)
+                if not result or result["status"] != "done":
+                    raise RuntimeError((result or {}).get("reason", "no dispatch"))
+                answer = result["answer"].upper()
+                if (
+                    token not in answer
+                    or word not in answer
+                    or (
+                        target == "codex"
+                        and not all(s in answer for s in ("BLUE", "CIRCLE"))
+                    )
+                ):
+                    raise RuntimeError("receiver did not recover fixture content")
+                if token in encode(result["carry"]) or word in encode(result["carry"]):
+                    raise RuntimeError("raw attachments entered carry")
+                if d.process(folder, simulation=True) is not None:
+                    raise RuntimeError("replayed dispatch")
+                assert load(folder / "state.json")["target_id"] == result["target_id"]
+            _, _, rows = d.snapshot(
+                target, result["target_id"], d.path_for(target, result["target_id"])
+            )
+            if not any(
+                role == "assistant" and token in text and word in text.upper()
+                for role, text in rows
+            ):
+                raise RuntimeError("receiver history did not confirm the reply")
+            routes.append(
+                dict(
+                    source=source,
+                    target=target,
+                    image="native" if target == "codex" else "local OCR",
+                    image_verified=True,
+                    document_verified=True,
+                    transcript_verified=True,
+                    no_replay=True,
+                )
+            )
+    return dict(
+        passed=True,
+        real_cli_calls=2,
+        simulated_interruptions=2,
+        synthetic_source_records=True,
+        routes=routes,
+    )
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--attachments",
+        action="store_true",
+        help="Test real receiving CLIs with temporary screenshot and document fixtures (requires PyMuPDF)",
+    )
+    parser.add_argument("--report", type=Path)
     mode.add_argument(
         "--chain",
         action="store_true",
@@ -236,7 +393,13 @@ if __name__ == "__main__":
         help="Use two real model calls with a 104 KB whitespace-padded conversation",
     )
     args = parser.parse_args()
-    if args.chain:
+    if args.attachments:
+        report = attachment_check()
+        print(json.dumps(report, indent=2))
+        if args.report:
+            with args.report.open("x", encoding="utf8") as stream:
+                json.dump(report, stream, indent=2)
+    elif args.chain:
         chain()
     elif args.long_context:
         long_context()

@@ -1,12 +1,16 @@
 """Synthetic transcripts only. No network, no personal sessions."""
 
+import base64
+import io
 import json
 import tempfile
 import unittest
 import uuid
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
+import attachments as media
 import desktop as d
 import handoff_context as hc
 import relay
@@ -99,8 +103,137 @@ class Context(unittest.TestCase):
             b = d.preview("codex", self.ident, "extended", "")
             self.assertEqual(b.messages, history(54)[-96:])
             turns[0]["items"][0]["content"].append(dict(type="image"))
-            with self.assertRaisesRegex(Fault, "attachment"):
-                d.preview("codex", self.ident, "extended", "")
+            preview = d.preview("codex", self.ident, "extended", "")
+            self.assertEqual(preview.stats["attachment_missing"], 1)
+            self.assertIn("53 user", preview.prompt)
+
+    def test_document_approval_never_follows_bare_paths(self):
+        p = self.base / "report.txt"
+        p.write_text("SAMPLE-CONTENT", encoding="utf8")
+        header = f"# Files mentioned by the user:\n\nreport.txt: {p}\n\n## My request:\nReview this"
+        msg = media.codex_user([dict(type="text", text=header)])
+        self.assertEqual(str(msg), "Review this")
+        rows = [("user", msg)]
+        approved = {str(p): media.approved_file(p)}
+        with patch.object(
+            media, "checked_path", side_effect=AssertionError("unexpected read")
+        ):
+            for enabled, files, receiver in [
+                (False, approved, "codex"),
+                (True, {}, "gemini"),
+                (True, approved, "fallback"),
+            ]:
+                result = hc.build(media.materialize(rows, enabled, files, receiver))
+                self.assertNotIn(str(p), result.prompt)
+                self.assertEqual(result.stats["attachment_missing"], 1)
+            self.assertFalse(
+                hasattr(media.codex_user([dict(type="text", text=str(p))]), "refs")
+            )
+        result = hc.build(media.materialize(rows, True, approved, "gemini"))
+        self.assertIn("SAMPLE-CONTENT", result.prompt)
+        self.assertNotIn("SAMPLE-CONTENT", encode(result.messages))
+        self.assertNotIn("SAMPLE-CONTENT", hc.remember("", rows))
+        p.write_text("changed data", encoding="utf8")
+        stale = hc.build(media.materialize(rows, True, approved, "gemini"))
+        self.assertNotIn("changed data", stale.prompt)
+        self.assertEqual(stale.attachments[0]["status"], "attachment_changed")
+
+    def test_gemini_upload_guard_and_scope(self):
+        root = self.base / "session"
+        (root / ".user_uploaded").mkdir(parents=True)
+        good = root / ".user_uploaded" / "a.txt"
+        good.write_text("VALUE-513", encoding="utf8")
+        outside = self.base / "outside.txt"
+        outside.write_text("NEVER_SEND", encoding="utf8")
+        row = dict(
+            media=[
+                dict(uri=str(outside)),
+                dict(
+                    uri=str(good) if str(good).startswith("\\\\?\\") else good.as_uri()
+                ),
+            ]
+        )
+        msg = media.gemini_message("summarize", row, root)
+        bundle = hc.build(media.materialize([("user", msg)], True, {}, "codex"))
+        self.assertIn("VALUE-513", bundle.prompt)
+        self.assertNotIn("NEVER_SEND", bundle.prompt)
+        self.assertNotIn(str(root), bundle.prompt)
+        good.write_text(fake_bearer(), encoding="utf8")
+        with self.assertRaisesRegex(Fault, "sensitive"):
+            media.materialize([("user", msg)], True, {}, "codex")
+        next_turn = media.materialize(
+            [("user", msg), ("user", "next")], True, {}, "codex"
+        )
+        self.assertFalse(hc.build(next_turn).attachments)
+
+    def test_images_per_receiver_and_workspace(self):
+        img = "data:image/png;base64," + base64.b64encode(b"test fixture").decode()
+        msg = media.codex_user(
+            [dict(type="text", text="Explain"), dict(type="image", url=img)]
+        )
+        rows = [("user", msg)]
+        with patch.object(media, "screenshot", return_value=("SCREEN-640", b"pixels")):
+            native = hc.build(media.materialize(rows, True, {}, "codex"))
+            self.assertEqual(native.images, (b"pixels",))
+            self.assertNotIn("SCREEN-640", native.prompt)
+            self.assertNotIn("base64", native.prompt)
+            ocr = hc.build(
+                media.materialize(rows, True, {}, "gemini"),
+                project={"files": {"a.py": "v=1\n"}, "editable": ["a.py"]},
+                instructions=d.workspace.INTRO,
+            )
+            self.assertFalse(ocr.images)
+            self.assertIn("SCREEN-640", d.workspace.gemini_parts(ocr.prompt)[1])
+        with (
+            patch.object(media, "screenshot", return_value=(fake_bearer(), b"pixels")),
+            self.assertRaisesRegex(Fault, "sensitive"),
+        ):
+            media.materialize(rows, True, {}, "codex")
+
+    def test_docx_plain_text_and_limits(self):
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as z:
+            z.writestr(
+                "word/document.xml",
+                '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>TEXT</w:t></w:r></w:p></w:document>',
+            )
+            z.writestr("word/comments.xml", "ignored")
+        self.assertEqual(media.document(".docx", data.getvalue()), "TEXT")
+        text = media.Message(
+            "Please read",
+            items=[
+                dict(mode="document text", text="A" * 96000),
+                dict(mode="document text", text="B" * 10000),
+            ],
+        )
+        result = hc.build([("user", text)])
+        self.assertEqual(result.stats["attachment_missing"], 1)
+        self.assertLess(len(result.prompt.encode()), 156000)
+
+    def test_attachment_only_no_usable_input(self):
+        msg = media.codex_user([dict(type="image", url="https://example.com/p.png")])
+        with self.assertRaisesRegex(Fault, "attachment"):
+            hc.build(media.materialize([("user", msg)], True, {}, "gemini"))
+
+    def test_attachments_not_saved_in_receipt_or_memory(self):
+        with patch.object(d, "snapshot", return_value=("start", False, history(1))):
+            d.enable("codex", self.ident, share_files=True, follow=True, memory=True)
+        path = self.base / "temp.txt"
+        path.write_text("Remember VALUE-129", encoding="utf8")
+        msg = media.codex_user(
+            [dict(type="text", text="review"), dict(type="localFile", path=str(path))]
+        )
+        model = Mock()
+        state = d.process(
+            self.folder, model, lambda *_: ("next", True, [("user", msg)])
+        )
+        self.assertIn("VALUE-129", model.calls[0][1])
+        self.assertNotIn("VALUE-129", encode(state))
+        receipt = load(
+            self.folder / (relay.sha("codex" + self.ident + "next") + ".json")
+        )
+        self.assertNotIn("VALUE-129", encode(receipt))
+        self.assertNotIn("approved", receipt)
 
     def test_large_gemini_transcript(self):
         p = d.transcript(self.ident)

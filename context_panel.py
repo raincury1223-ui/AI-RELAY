@@ -2,7 +2,8 @@
 
 import threading
 import tkinter as tk
-from tkinter import messagebox
+from pathlib import Path
+from tkinter import filedialog, messagebox
 
 import desktop as d
 from handoff_context import DEFAULT, MAX_NOTE, PROFILES, validate_options
@@ -31,7 +32,7 @@ ERRORS = {
     "sensitive": "含疑似敏感内容，已阻止接力。",
     "context": "请检查最新请求是否为空、过长或缺少文字。",
     "size": "文本超过当前字节上限。",
-    "attachment": "最新回合包含附件，无法接力。",
+    "attachment": "仅有附件且无可读内容，请授权附件或补充文字。",
     "truncated": "最新请求在本地日志中被截断，请缩短后重新发送。",
     "changed": "会话授权已变化，请关闭窗口并重新选择。",
     "busy": "监听正在处理这条会话，请稍后重试。",
@@ -60,6 +61,33 @@ def describe(bundle):
         parts.append("【固定备注】\n" + bundle.pinned)
     if bundle.checkpoint:
         parts.append("【本回合备注】\n" + bundle.checkpoint)
+    if bundle.attachments:
+        parts.append("【最新回合附件】")
+        for n, item in enumerate(bundle.attachments, 1):
+            mode = item.get("mode", "")
+            if mode == "image":
+                parts.append(
+                    f"{n}. 将发送去除元数据的 PNG 图片，{len(bundle.images[item['image_number'] - 1]):,} 字节。图片可包含未识别的隐私信息。"
+                )
+            elif item.get("text"):
+                parts.append(
+                    f"{n}. "
+                    + ("截图识别文字" if mode == "OCR text only" else "文档正文")
+                    + "\n"
+                    + item["text"]
+                )
+            if item.get("status"):
+                reason = {
+                    "attachment_unapproved": "未授权，请点「授权文档」选择原文件",
+                    "attachment_changed": "文件已变化，请重新授权",
+                    "attachment_ocr": "Windows 文字识别不可用",
+                    "no readable text": "未识别到文字",
+                    "truncated": "正文已截短",
+                    "not shared": "未开启共享或接手端为第三方",
+                    "attachment_size": "附件超过大小限制",
+                    "over file limit": "超过附件数量上限",
+                }.get(item["status"], "文件不可用或格式不支持")
+                parts.append(f"{n}. {reason}")
     for role, text in bundle.messages:
         parts.append(("【用户】" if role == "user" else "【助手】") + "\n" + text)
     if bundle.project:
@@ -170,12 +198,45 @@ class ContextWindow:
             ),
             0,
         )
-        self.switches = switches.winfo_children()
+        media = row(options, (7, 0))
+        self.share_files = tk.BooleanVar(
+            value=self.enabled and state.get("share_files") is True
+        )
+        self.approved = dict(state.get("approved", {})) if self.enabled else {}
+        left(
+            check(media, "接力最新回合的截图和附件", self.share_files, self.invalidate)
+        )
+        right(button(media, "清空授权", self.clear_files), 0)
+        self.approve = right(button(media, "授权文档", self.approve_files))
+        self.switches = switches.winfo_children() + media.winfo_children()
         preview = card(main, expand=True, pady=(12, 0), pad=(16, 12))
         bar = row(preview)
         self.preview_btn = right(button(bar, "本地预览", self.preview), 0)
         self.stats = left(label(bar, "", 13, BLUE, True))
         self.body = reader(preview)
+        self.invalidate()
+
+    def clear_files(self):
+        self.approved.clear()
+        self.share_files.set(False)
+        self.invalidate()
+
+    def approve_files(self):
+        paths = filedialog.askopenfilenames(
+            parent=self.win, title="选择桌面消息中提及的文档，文件修改后需重新授权"
+        )
+        if not paths:
+            return
+        try:
+            approved = {str(Path(p)): d.attachments.approved_file(p) for p in paths}
+        except (OSError, ValueError, d.Fault):
+            return messagebox.showwarning(
+                "AI Relay",
+                "无法授权，请检查文件大小、路径及读取权限。",
+                parent=self.win,
+            )
+        self.approved.update(approved)
+        self.share_files.set(True)
         self.invalidate()
 
     def options(self):
@@ -187,6 +248,7 @@ class ContextWindow:
             self.invalidate()
 
     def invalidate(self, event=None):
+        self.approve.config(text=f"授权文档  ·  {len(self.approved)}")
         self.revision += 1
         source, self.current_id = (
             self.cursor
@@ -206,7 +268,12 @@ class ContextWindow:
             "点击「本地预览」查看当前选中的对话与备注，不会向模型发送请求。\n\n"
             "长期记忆会保留含目标、约束或待办等关键词的用户原句。关闭并保存可清空摘录。\n\n"
             "连续接力会把监听转到接手方生成的新会话。请在新会话继续提问，原会话保留总开关。\n\n"
-            "预览按当前回合生成。实际接力时会重新读取最新内容。附件和工具日志不在共享范围内。"
+            "开启附件后，Codex 接收图片，Gemini 接收本机识别的截图文字。只在消息中提及路径的文件须单独授权，内容变化后重新选择。第三方兜底不收附件。"
+            + (
+                "\n已选文档   " + "、".join(Path(p).name for p in self.approved)
+                if self.approved
+                else ""
+            )
             + (
                 "\n\n已绑定工作环境，接力时还会发送授权清单中的文件。"
                 if self.bound
@@ -228,7 +295,12 @@ class ContextWindow:
         if self.busy:
             return
         profile, pinned = self.options()
-        opts = {"memory": self.memory.get(), "follow": self.follow.get()}
+        opts = {
+            "memory": self.memory.get(),
+            "follow": self.follow.get(),
+            "share_files": self.share_files.get(),
+            "approved": dict(self.approved),
+        }
         scope = ""
         if self.bound:
             scope += "\n该会话已绑定工作环境，将同时发送授权清单中的项目文件。"
@@ -236,6 +308,12 @@ class ContextWindow:
             scope += "\n长期记忆会在本机保存并随请求附上最多 4096 字节的用户原句。"
         if opts["follow"]:
             scope += "\n连续接力将保存本次所选文字，跟随新会话并允许其后续文字双向交接，最多 4 次。"
+        if opts["share_files"]:
+            scope += (
+                "\n允许向另一端发送最新回合上传的图片、识别文字及文档正文（最多 4 件，共 8 MiB）。图片隐私无法完全筛查，接手端可能保留副本。路径文档授权数为 "
+                + str(len(self.approved))
+                + "。"
+            )
         try:
             validate_options(profile, pinned)
         except d.Fault as ex:

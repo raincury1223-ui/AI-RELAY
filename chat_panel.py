@@ -401,6 +401,8 @@ class Chats:
                 stats = state.get("context_stats")
                 if isinstance(stats, dict):
                     text += f"    ·    上次 {stats.get('messages', 0)} 条"
+                    if "attachment_missing" in stats:
+                        text += f"  ·  图片 {stats['attachment_images']}  文本 {stats['attachment_texts']}  未完整发送 {stats['attachment_missing']}"
             reason = warning or state.get("reason")
             if reason and flag:
                 text += "  ·  " + {
@@ -413,7 +415,7 @@ class Chats:
                     "quota_unconfirmed": "尚未确认额度耗尽",
                     "target_limit": "接手端暂无可用额度",
                     "sensitive": "含疑似敏感内容",
-                    "attachment": "含附件，无法接力",
+                    "attachment": "附件无可用内容，请检查接力上下文或补充文字",
                     "truncated": "最新请求在本地日志中被截断，请缩短后重新发送",
                     "context": "上下文超限",
                     "auth": "请登录 CLI",
