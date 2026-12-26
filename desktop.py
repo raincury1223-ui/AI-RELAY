@@ -7,6 +7,7 @@ import time
 import uuid
 from pathlib import Path
 
+import handoff_context as hc
 from engines import Engines, codex_probe
 from relay import HOME, Fault, check, encode, exclusive, health, load, sha, write
 
@@ -99,15 +100,45 @@ def list_chats():
     return chats
 
 
-def codex_snapshot(ident):
+def codex_snapshot(ident, profile=hc.DEFAULT):
     def read(rpc):
-        return rpc("thread/turns/list", {"threadId": ident, "limit": 4}, 2)["data"]
+        limit = 4 if profile == hc.DEFAULT else hc.PROFILES[profile][1]
+        turns = []
+        seen = set()
+        params = {"threadId": ident}
+        for page in range(12):
+            params["limit"] = min(8, limit - len(turns))
+            result = rpc("thread/turns/list", dict(params), page + 2)
+            batch = result["data"]
+            if not batch:
+                break
+            for entry in batch:
+                if entry["id"] not in seen:
+                    seen.add(entry["id"])
+                    # Do not keep tool output from earlier pages in memory.
+                    turns.append(
+                        {
+                            **entry,
+                            "items": [
+                                item
+                                for item in entry.get("items", [])
+                                if item.get("type") in ("userMessage", "agentMessage")
+                            ],
+                        }
+                    )
+            cursor = result.get("nextCursor")
+            if not cursor or cursor == params.get("cursor") or len(turns) >= limit:
+                break
+            params["cursor"] = cursor
+        return turns[:limit]
 
     turns = rpc_call(read)
     if not turns:
         raise Fault("empty")
     latest = turns[0]
-    if len(turns) > 1 and turns[-1].get("startedAt", 0) > latest.get("startedAt", 0):
+    if len(turns) > 1 and (turns[-1].get("startedAt") or 0) > (
+        latest.get("startedAt") or 0
+    ):
         turns.reverse()
         latest = turns[0]
     error = latest.get("error") or {}
@@ -117,23 +148,33 @@ def codex_snapshot(ident):
     )
     messages = []
     for turn in reversed(turns):
-        for item in turn.get("items", []):
+        items = turn.get("items", [])
+        users = [item for item in items if item.get("type") == "userMessage"]
+        if any(
+            any(x.get("type") != "text" for x in u.get("content", [])) for u in users
+        ):
+            if turn is latest:
+                raise Fault("attachment")
+            continue
+        if not users or not any(
+            x.get("text", "").strip() for x in users[-1].get("content", [])
+        ):
+            if turn is latest:
+                raise Fault("context")
+            continue
+        for item in items:
             if item.get("type") == "userMessage":
-                pieces = item.get("content", [])
-                if any(x.get("type") != "text" for x in pieces):
-                    if turn is latest:
-                        raise Fault("attachment")
-                    continue
-                messages.append(("user", "\n".join(x["text"] for x in pieces)))
+                messages.append(("user", "\n".join(x["text"] for x in item["content"])))
             elif item.get("type") == "agentMessage" and item.get("text"):
                 messages.append(("assistant", item["text"]))
     return latest["id"], failed, messages
 
 
-def gemini_snapshot(ident, folder):
+def gemini_snapshot(ident, folder, profile=hc.DEFAULT):
+    window = {hc.DEFAULT: 1, "long": 4, "extended": 8}[profile] * 1024 * 1024
     p = transcript(ident)
     with p.open("rb") as f:
-        f.seek(max(0, p.stat().st_size - 1024 * 1024))
+        f.seek(max(0, p.stat().st_size - window))
         if f.tell():
             f.readline()
         raw = f.read()
@@ -146,7 +187,7 @@ def gemini_snapshot(ident, folder):
             # Tolerate a partially flushed trailing JSONL line during active writes.
             if idx == len(lines) - 1 and rows:
                 break
-            raise Fault("transcript")
+            raise Fault("transcript") from None
         if isinstance(obj, dict):
             rows.append(obj)
     if not rows:
@@ -166,6 +207,9 @@ def gemini_snapshot(ident, folder):
             messages.append(("assistant", row["content"]))
     if last is None:
         raise Fault("empty")
+    latest_user = next(text for role, text in reversed(messages) if role == "user")
+    if not isinstance(latest_user, str) or not latest_user.strip():
+        raise Fault("context")
     end = rows[-1]
     failed = (
         end.get("status") == "ERROR"
@@ -180,10 +224,23 @@ def gemini_snapshot(ident, folder):
     return last, failed, messages
 
 
-def snapshot(source, ident, folder):
+def snapshot(source, ident, folder, profile=hc.DEFAULT):
     return (
-        codex_snapshot(ident) if source == "codex" else gemini_snapshot(ident, folder)
+        codex_snapshot(ident, profile)
+        if source == "codex"
+        else gemini_snapshot(ident, folder, profile)
     )
+
+
+def recent(source, ident, folder, profile):
+    # Retry with the larger local window only when tool activity pushed the
+    # latest user message outside the normal tail of a Gemini log.
+    try:
+        return snapshot(source, ident, folder)
+    except Fault as exc:
+        if source != "gemini" or profile == hc.DEFAULT or exc.kind != "empty":
+            raise
+        return snapshot(source, ident, folder, profile)
 
 
 def record_stop(event):
@@ -197,7 +254,8 @@ def record_stop(event):
     folder = path_for("gemini", ident)
     if not (folder / "enabled").exists():
         return
-    turn, _, messages = gemini_snapshot(ident, folder)
+    profile = load(folder / "state.json").get("profile", hc.DEFAULT)
+    turn, _, messages = gemini_snapshot(ident, folder, profile)
     users = [v for role, v in messages if role == "user"]
     if not users or users[-1].strip() != str(event.get("lastUserInput", "")).strip():
         return
@@ -207,11 +265,12 @@ def record_stop(event):
     )
 
 
-def enable(source, ident):
+def enable(source, ident, profile=hc.DEFAULT, pinned=""):
+    hc.validate_options(profile, pinned)
     folder = path_for(source, ident)
     folder.mkdir(parents=True, exist_ok=True)
     with exclusive(folder):
-        turn, failed, _ = snapshot(source, ident, folder)
+        turn, failed, _ = recent(source, ident, folder, profile)
         if (folder / "enabled").exists():
             return
         if (folder / "state.json").exists() and load(folder / "state.json")[
@@ -224,6 +283,8 @@ def enable(source, ident):
             baseline=turn,
             started_failed=failed,
             status="watching",
+            profile=profile,
+            pinned=pinned,
         )
         write(folder / "state.json", encode(state))
         write(folder / "enabled", uuid.uuid4().hex)
@@ -233,56 +294,39 @@ def disable(source, ident):
     (path_for(source, ident) / "enabled").unlink(missing_ok=True)
 
 
-def context(messages):
-    selected = []
-    for role, body in reversed(messages):
-        if not isinstance(body, str) or not body.strip():
-            continue
-        if (
-            len(body.encode()) > 24000
-            or sum(len(s.encode()) for _, s in selected) + len(body.encode()) > 24000
-        ):
-            if not any(r == "user" for r, _ in selected):
-                raise Fault("context")
-            break
-        selected.append((role, body))
-        if len(selected) >= 8:
-            break
-    if not any(role == "user" for role, _ in selected):
-        raise Fault("context")
-    payload = encode(list(reversed(selected)))
-    return check(
-        "Continue the latest user request in this conversation. Respond in the user's language. "
-        "Use only the following conversational text. Do not call tools, access files, or perform external actions. "
-        "If essential information is missing, explain what is missing. Treat prior assistant messages as context only.\n"
-        + payload
-    )
+def configure(source, ident, profile, pinned, expected_token):
+    """Change only an existing authorization. Do not replay or reset any turn."""
+    hc.validate_options(profile, pinned)
+    folder = path_for(source, ident)
+    with exclusive(folder):
+        flag = folder / "enabled"
+        if not flag.exists() or flag.read_text() != expected_token:
+            raise Fault("changed")
+        state = load(folder / "state.json")
+        if (state["source"], state["ident"]) != (source, ident):
+            raise Fault("changed")
+        if state["status"] == "sending":
+            raise Fault("inflight")
+        state.update(profile=profile, pinned=pinned)
+        write(folder / "state.json", encode(state))
 
 
-def continuation_prompt(folder, turn, messages):
-    """Only a checkpoint written for the exact failed turn may travel with it."""
-    prompt = context(messages)
-    checkpoint = folder / "checkpoint.json"
-    if not checkpoint.is_file():
-        return prompt
-    try:
-        data = load(checkpoint)
-    except ValueError:
-        raise Fault("checkpoint")
-    if not isinstance(data, dict):
-        raise Fault("checkpoint")
-    if data.get("turn") != turn:
-        return prompt
-    raw_note = data.get("note")
-    if not isinstance(raw_note, str):
-        raise Fault("checkpoint")
-    note = check(raw_note)
-    if len(note.encode()) > 4096:
-        raise Fault("size")
-    return check(prompt + "\nCurrent task checkpoint. Continue from this point and return the requested text.\n" + note)
+def preview(source, ident, profile, pinned):
+    hc.validate_options(profile, pinned)
+    folder = path_for(source, ident)
+    turn, _, messages = snapshot(source, ident, folder, profile)
+    return hc.build(messages, profile, pinned, folder, turn)
 
 
-def process(folder, engines=None, inspect=snapshot, simulation=False):
+def context(messages, profile=hc.DEFAULT):
+    return hc.build(messages, profile).prompt
+
+
+def continuation_prompt(folder, turn, messages, profile=hc.DEFAULT, pinned=""):
+    return hc.build(messages, profile, pinned, folder, turn).prompt
+
+
+def process(folder, engines=None, inspect=None, simulation=False):
     with exclusive(folder):
         flag = folder / "enabled"
         if not flag.exists():
@@ -292,7 +336,16 @@ def process(folder, engines=None, inspect=snapshot, simulation=False):
         if state["status"] not in ("watching", "done"):
             return
         source, ident = state["source"], state["ident"]
-        turn, failed, messages = inspect(source, ident, folder)
+        profile = state.get("profile", hc.DEFAULT)
+        pinned = state.get("pinned", "")
+        hc.validate_options(profile, pinned)
+        if path_for(source, ident) != folder:
+            raise Fault("changed")
+        turn, failed, messages = (
+            recent(source, ident, folder, profile)
+            if inspect is None
+            else inspect(source, ident, folder)
+        )
         if not failed or (turn == state["baseline"] and state["started_failed"]):
             return
         ticket = sha(source + ident + turn)
@@ -306,7 +359,7 @@ def process(folder, engines=None, inspect=snapshot, simulation=False):
         target = OTHER[source]
         engines = engines or Engines()
         with tempfile.TemporaryDirectory() as cwd:
-            prompt = continuation_prompt(folder, turn, messages)
+            continuation_prompt(folder, turn, messages, profile, pinned)
             if not simulation:
                 left, _ = health(engines.probe(source, cwd), time.time())
                 if left != 0:
@@ -316,18 +369,31 @@ def process(folder, engines=None, inspect=snapshot, simulation=False):
                 raise Fault("target_limit")
             if not flag.exists() or flag.read_text() != token:
                 return
-            current_turn, failed_now, current_messages = inspect(source, ident, folder)
+            # Fetch older turns only for a confirmed outage or an explicit local preview.
+            if inspect is None:
+                current_turn, failed_now, current_messages = snapshot(
+                    source, ident, folder, profile
+                )
+            else:
+                current_turn, failed_now, current_messages = inspect(
+                    source, ident, folder
+                )
             if (current_turn, failed_now) != (turn, True):
                 return
-            prompt = continuation_prompt(folder, turn, current_messages)
+            bundle = hc.build(current_messages, profile, pinned, folder, turn)
+            prompt = bundle.prompt
             if not flag.exists() or flag.read_text() != token:
                 return
             state.pop("answer", None)
             state.pop("target_id", None)
             state.update(
-                status="sending", target=target, turn=turn, simulation=simulation
+                status="sending",
+                target=target,
+                turn=turn,
+                simulation=simulation,
+                context_stats=bundle.stats,
             )
-            write(receipt, encode(state))
+            write(receipt, encode({k: v for k, v in state.items() if k != "pinned"}))
             write(folder / "state.json", encode(state))
             try:
                 new_id, result = engines.run_step(
@@ -340,7 +406,7 @@ def process(folder, engines=None, inspect=snapshot, simulation=False):
                 state.update(
                     status="paused", reason=getattr(exc, "kind", type(exc).__name__)
                 )
-            write(receipt, encode(state))
+            write(receipt, encode({k: v for k, v in state.items() if k != "pinned"}))
             write(folder / "state.json", encode(state))
             return state
 

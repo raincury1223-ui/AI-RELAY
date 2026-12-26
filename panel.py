@@ -209,14 +209,19 @@ class Panel:
         )
         line = row(options)
         left(label(line, "首发模型", 14, MUTED))
-        self.first = left(combo(line, ["自动 · 余量优先", "Codex", "Gemini"], 17), 20)
-        left(label(line, "预警线", 14, MUTED))
+        self.first = left(combo(line, ["余量优先", "Codex", "Gemini"], 9), 12)
+        left(label(line, "预警线", 14, MUTED), 6)
         self.threshold = left(
-            combo(line, ["0%", "5%", "10%", "15%", "20%", "25%", "30%", "40%"], 6, 2),
-            20,
+            combo(line, ["0%", "5%", "10%", "15%", "20%", "25%", "30%", "40%"], 5, 2),
+            12,
         )
-        left(label(line, "最多换手", 14, MUTED))
-        self.limit = left(combo(line, [f"{n} 次" for n in range(17)], 6, 4), 0)
+        left(label(line, "换手上限", 14, MUTED), 6)
+        self.limit = left(combo(line, [f"{n} 次" for n in range(17)], 5, 4), 12)
+        left(label(line, "上下文", 14, MUTED), 6)
+        self.budget = left(
+            combo(line, ["64 KB", "128 KB", "256 KB", "512 KB"], 7, 2), 0
+        )
+        self.budget.bind("<<ComboboxSelected>>", lambda e: self.consent.set(False))
 
         main = card(new, expand=True)
         line = row(main, (0, 8))
@@ -351,7 +356,9 @@ class Panel:
         if not paths:
             return
         try:
-            items = {Path(p).name: read_input(p) for p in paths}
+            items = {
+                Path(p).name: read_input(p, max_bytes=self.max_bytes()) for p in paths
+            }
             if len(items) != len(paths):
                 raise Fault("duplicate")
             self.files = items
@@ -368,6 +375,9 @@ class Panel:
             "AI Relay", reason(ex.kind) if isinstance(ex, Fault) else str(ex)[:200]
         )
 
+    def max_bytes(self):
+        return int(self.budget.get().split()[0]) * 1000
+
     def task(self):
         steps = [
             dict(file=self.filename.get().strip(), instruction=s.strip())
@@ -382,6 +392,7 @@ class Panel:
             first=("auto", "codex", "gemini")[self.first.current()],
             threshold=int(self.threshold.get().rstrip("%")) / 100,
             max_handoffs=self.limit.current(),
+            max_bytes=self.max_bytes(),
             auto_repair=self.repair.get(),
             policy="local_only",
             goal=self.goal.get().strip(),

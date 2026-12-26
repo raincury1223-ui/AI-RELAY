@@ -8,6 +8,8 @@ from pathlib import Path
 from tkinter import messagebox
 
 import desktop as d
+from context_panel import ContextWindow, caption
+from handoff_context import DEFAULT, PROFILES
 from relay import Fault, exclusive, load
 from ui import (
     INK,
@@ -115,7 +117,8 @@ class Chats:
         self.query.trace_add("write", lambda *_: self.update())
         line = row(main, (4, 0))
         self.note = left(label(line, "", 13, MUTED))
-        self.toggle = right(button(line, "开启自动接力", self.switch, True), 0)
+        self.toggle = right(button(line, "开启自动接力", self.switch, True), 10)
+        self.settings = right(button(line, "接力上下文", self.settings_dialog), 0)
         bottom = card(tab, expand=True, pady=(14, 0))
         bar = row(bottom)
         left(label(bar, "接手续答", 16, INK, True))
@@ -230,6 +233,7 @@ class Chats:
         selected = self.tree.selection()
         key = selected[0] if selected else None
         answer = ""
+        self.settings.config(state="normal" if key in self.records else "disabled")
         if key not in self.records:
             self.toggle.config(state="disabled", text="开启自动接力")
             self.status.set("选择会话查看接力状态和续答。")
@@ -240,9 +244,15 @@ class Chats:
                 state="disabled" if self.switching else "normal",
             )
             text = f"{d.NAMES[source]}    {ident}    ·    {desc}"
+            profile = state.get("profile", DEFAULT)
+            if flag and isinstance(profile, str) and profile in PROFILES:
+                text += "   ·   " + caption(profile).replace("   ", " ")
             target = state.get("target")
             if state.get("target_id") and target in d.NAMES:
                 text += f"\n→  {d.NAMES[target]}    {state['target_id']}"
+                stats = state.get("context_stats")
+                if isinstance(stats, dict):
+                    text += f"    ·    上次 {stats.get('messages', 0)} 条"
             reason = warning or state.get("reason")
             if reason and flag:
                 text += "  ·  " + {
@@ -274,24 +284,15 @@ class Chats:
             self.next_check = 0
             self.update()
             return
-        if not messagebox.askyesno(
-            "启用自动接力",
-            f"将这条 {d.NAMES[source]} 会话的最近文字交给 {d.NAMES[d.OTHER[source]]} 续答？\n\n{ident}\n\n"
-            "仅在明确的订阅额度中断后发送，最多 8 条文字消息（24 KB）和本回合已有的接力备注（最多 4 KB）。结果显示在本面板。",
-        ):
-            return
-        self.switching = True
-        self.toggle.config(state="disabled")
+        self.settings_dialog()
 
-        def work():
+    def settings_dialog(self):
+        selected = self.tree.selection()
+        if selected and selected[0] in self.records:
             try:
-                d.enable(source, ident)
-                message = ""
-            except Exception as ex:
-                message = "开启失败 · " + getattr(ex, "kind", type(ex).__name__)
-            self.panel.q.put((self.switched, message))
-
-        threading.Thread(target=work, daemon=True).start()
+                return ContextWindow(self, self.records[selected[0]])
+            except OSError as exc:
+                self.panel.warn(exc)
 
     def switched(self, message):
         self.switching = False

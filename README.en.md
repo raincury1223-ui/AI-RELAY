@@ -61,7 +61,7 @@ The sidebar queries each provider separately and shows the lowest remaining frac
 
 If neither provider has a confirmed positive fraction at automatic selection, AI Relay waits when both are exhausted and otherwise pauses. Retries start from the last accepted inputs. Rejected drafts stay local. When enabled, this option includes `contains`, `not_contains` and `min_chars` in the request. The `exact` and `regex` checks stay local.
 
-Each step produces a complete new version of one file. AI Relay saves a snapshot after validation and passes the latest accepted version to the next worker. It supports `min_chars`, `contains`, `not_contains` (e.g., blocking `TODO`), multiline `regex`, optional `exact` matches, and automatic Python or JSON syntax validation. Generated code is never executed. The default 64 KB payload limit can be raised up to 256 KB via `max_bytes` in `TASK.json`.
+Each step produces a complete new version of one file. AI Relay saves a snapshot after validation and passes the latest accepted version to the next worker. It supports `min_chars`, `contains`, `not_contains` (e.g., blocking `TODO`), multiline `regex`, optional `exact` matches, and automatic Python or JSON syntax validation. Generated code is never executed. New dashboard tasks default to a 256 KB budget. Choose 64, 128, 256 or 512 KB in **Context (上下文)**. Imported JSON still defaults to 64,000 bytes and accepts up to 512,000 via `max_bytes`. The limit applies separately to the task definition, each request and each output. If a request is too large, AI Relay compacts its step log and JSON layout first. If it still exceeds the budget, the task pauses without truncating files.
 
 AI Relay checks quota between steps. If quota runs out mid-step, the other provider can retry the unfinished step. If both are exhausted, the worker waits and checks again. Temporary HTTP 429 errors get limited retries. Sign-in issues, approval requests, and timeouts pause the task.
 
@@ -71,7 +71,23 @@ In **Desktop chats (桌面聊天)**, select a conversation, click **Enable autom
 
 Search by title or ID, or check **Enabled only (只看已开启)**. Enabled chats stay at the top, even when no longer in the recent list. The visible chat page refreshes the list every minute.
 
-AI Relay sends up to eight recent user and assistant text messages, with a combined limit of 24 KB. If a checkpoint note is already bound to this exact turn, it can add up to 4 KB. It excludes attachments, tool logs, and project files. The receiving provider starts a separate conversation. The original window stays unchanged. Codex replies appear in Codex history and Gemini replies in Antigravity CLI history. Both are available in the dashboard.
+#### Handoff context
+
+Select a chat, open **Handoff context (接力上下文)**, choose a history range and optionally enter a pinned note. **Local preview (本地预览)** shows the currently selected text and byte counts without calling a model or enabling handoff. Saving applies only to this chat. Existing authorizations retain the standard range.
+
+| History range | Maximum messages | Text budget |
+| --- | ---: | ---: |
+| Standard (标准, default) | 8 | 24 KB |
+| Long (加长) | 32 | 96 KB |
+| Extended (超长) | 96 | 240 KB |
+
+![Handoff context settings and local preview](docs/images/context.png)
+
+- User and assistant messages count separately. AI Relay reads the chat again before dispatch, reserves space for the latest user request, then adds whole messages. It stops if the request alone exceeds the limit, the selected text triggers sensitive-data checks or the turn has changed.
+- A **pinned note** of up to 4,096 bytes is stored locally in plaintext and included at every handoff. Use it for project goals or terminology. A separate checkpoint of up to 4,096 bytes is included only for the matching turn.
+- One KB means 1,000 UTF-8 bytes. Available history, serialization overhead and the 262,144-byte total prompt limit may reduce the message count. Provider context windows and quotas still apply.
+
+AI Relay excludes attachments, tool logs and project files. The receiving provider starts a separate conversation. The original window stays unchanged. Codex replies appear in Codex history and Gemini replies in Antigravity CLI history. Both are available in the dashboard.
 
 ## Background operation and privacy
 
@@ -95,6 +111,8 @@ Task and chat records under `%LOCALAPPDATA%\AI-Relay` contain plaintext inputs a
 ## Testing and command line
 
 Offline tests cover quota detection, duplicate dispatches, checkpoint recovery, and Windows process management. Bidirectional tests used real model calls with simulated quota signals. Automatic desktop handoff after actual subscription exhaustion remains unverified. Running `live_check.py` or `desktop_check.py` uses quota and creates test conversations.
+
+The optional `python -B desktop_check.py --long-context` makes one real request to each provider. It uses 95 synthetic messages (about 104 KB with whitespace padding) and a simulated outage to check transmission and retrieval of a fact from the first message together with a pinned note.
 
 <details>
 <summary>Submit a two-step calculation from the command line</summary>

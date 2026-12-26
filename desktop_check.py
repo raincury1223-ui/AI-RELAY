@@ -1,6 +1,8 @@
 """Exercise both directions with real providers and isolated quota fixtures."""
 
+import argparse
 import json
+import tempfile
 import uuid
 from pathlib import Path
 
@@ -91,5 +93,65 @@ def run():
     print("PASS", d.BASE.name, flush=True)
 
 
+def long_context():
+    """Test both real receiving CLIs with synthetic messages and a simulated outage."""
+    from unittest.mock import patch
+
+    from relay import encode, write
+
+    rows = [
+        ("user", "Remember project name SAGE. Reply briefly."),
+        ("assistant", "OK."),
+    ]
+    for n in range(46):
+        rows.extend(
+            [
+                ("user", f"Section {n + 1}" + " " * 2240 + "end."),
+                ("assistant", "Noted."),
+            ]
+        )
+    rows.append(
+        (
+            "user",
+            "Return the first project name, then '-' and the two digits from the pinned note. Nothing else.",
+        )
+    )
+
+    def failure(*args):
+        return "second", True, rows
+
+    for source in d.NAMES:
+        with tempfile.TemporaryDirectory() as tmp, patch.object(d, "BASE", Path(tmp)):
+            ident = str(uuid.uuid4())
+            folder = d.path_for(source, ident)
+            folder.mkdir()
+            state = dict(
+                source=source,
+                ident=ident,
+                baseline="first",
+                started_failed=False,
+                status="watching",
+                profile="extended",
+                pinned="The two digits are 47.",
+            )
+            write(folder / "state.json", encode(state))
+            write(folder / "enabled", "test")
+            result = d.process(folder, inspect=failure, simulation=True)
+            stats = result["context_stats"]
+            print(source, "->", result["target"], result["status"], stats, flush=True)
+            if stats["messages"] != 95 or "SAGE-47" not in result.get("answer", ""):
+                raise SystemExit(result.get("reason", "Context check failed"))
+    print("PASS")
+
+
 if __name__ == "__main__":
-    run()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--long-context",
+        action="store_true",
+        help="Use two real model calls with a 104 KB whitespace-padded conversation",
+    )
+    if parser.parse_args().long_context:
+        long_context()
+    else:
+        run()
