@@ -1,9 +1,10 @@
 """Workspace scope editor and explicit diff review."""
 
 import os
+import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, simpledialog
 
 import desktop as d
 import workspace as ws
@@ -29,6 +30,8 @@ from ui import (
 )
 
 ERRORS = {
+    "workspace_new": "仅可预留项目根目录下的新 Python 模块名，例如 pricing.py，不能是测试或启动脚本。",
+    "workspace_subset": "所选组合未通过复测，未写入。请在副本目录查看 selection.txt。",
     "workspace_ack": "Gemini 未确认收到完整分段，已暂停。",
     "workspace_session": "接手会话发生变化，已暂停。",
     "repair_limit": "自动修复已达上限，测试仍未通过",
@@ -73,7 +76,7 @@ class WorkspaceWindow:
         self.root = config.get("root", "")
         self.files = {
             name: key
-            for key in ("editable", "reference")
+            for key in ("editable", "reference", "create")
             for name in config.get(key, [])
         }
         self.tests = tk.BooleanVar(value=config.get("tests", False))
@@ -109,7 +112,7 @@ class WorkspaceWindow:
         if config:
             left(button(footer, "解除绑定", self.detach))
         if self.state.get("workspace_attempt"):
-            left(button(footer, "差异与测试结果", self.review))
+            self.review_button = left(button(footer, "差异与测试结果", self.review))
         top = card(body, pad=(15, 12))
         line = row(top)
         left(button(line, "选择项目目录", self.pick))
@@ -118,6 +121,7 @@ class WorkspaceWindow:
         line = row(top, (10, 0))
         left(button(line, "添加可改文件", lambda: self.add("editable")))
         left(button(line, "添加只读文件", lambda: self.add("reference")))
+        left(button(line, "预留新模块", self.reserve))
         left(button(line, "移除", self.remove))
         line = row(top, (8, 0))
         left(check(line, "在 Windows 容器中运行 unittest", self.tests, self.sync_tests))
@@ -208,6 +212,29 @@ class WorkspaceWindow:
         except (OSError, ValueError, Fault) as exc:
             self.error(exc)
 
+    def reserve(self):
+        if not self.root:
+            self.pick()
+        if not self.root:
+            return
+        name = simpledialog.askstring(
+            "预留新模块",
+            "输入项目根目录下尚不存在的文件名，例如 pricing.py。\n须开启单测并添加只读测试。保存授权后，接手方才可在副本中新建此文件。",
+            parent=self.win,
+        )
+        if not name:
+            return
+        try:
+            key = ws.new_module(self.root, name.strip())
+            self.files[key] = "create"
+            self.tests.set(True)
+            self.sync_tests()
+            self.refresh()
+            self.tree.selection_set(key)
+            self.tree.see(key)
+        except (OSError, ValueError, Fault) as exc:
+            self.error(exc)
+
     def remove(self):
         for key in self.tree.selection():
             self.files.pop(key, None)
@@ -223,8 +250,12 @@ class WorkspaceWindow:
         total = assets = 0
         for key, mode in self.files.items():
             try:
-                text = ws.read_project_file(Path(self.root) / ws.path_name(key))
-                self.contents[key] = text
+                if mode == "create":
+                    ws.new_module(self.root, key)
+                    text = ""
+                else:
+                    text = ws.read_project_file(Path(self.root) / ws.path_name(key))
+                    self.contents[key] = text
                 if isinstance(text, bytes):
                     size = len(text)
                     assets += size
@@ -240,7 +271,11 @@ class WorkspaceWindow:
                 iid=key,
                 values=(
                     "  " + key,
-                    "可修改" if edit else ("本地资源" if ws.is_asset(key) else "只读"),
+                    "允许新建"
+                    if mode == "create"
+                    else "可修改"
+                    if edit
+                    else ("本地资源" if ws.is_asset(key) else "只读"),
                     size,
                 ),
                 tags=("active" if edit else "good",),
@@ -257,6 +292,12 @@ class WorkspaceWindow:
 
     def display(self):
         keys = self.tree.selection()
+        if keys and self.files.get(keys[0]) == "create":
+            replace_text(
+                self.preview,
+                "预留文件名，尚未写入磁盘。只有在副本通过测试且你确认合入后才会创建。",
+            )
+            return
         if keys and isinstance(self.contents.get(keys[0]), bytes):
             info = ws.asset_info(self.contents[keys[0]])
             replace_text(
@@ -281,6 +322,7 @@ class WorkspaceWindow:
                 [n for n, m in self.files.items() if m == "reference"],
                 self.tests.get(),
                 self.repair.get(),
+                create=[n for n, m in self.files.items() if m == "create"],
             )
             live = ws.snapshot(cfg)
             if live != self.contents:
@@ -291,6 +333,10 @@ class WorkspaceWindow:
                 if cfg["tests"]
                 else "不执行生成的代码。"
             )
+            if cfg.get("create"):
+                note += "\n允许新建并在合入后共享以下模块：" + ", ".join(cfg["create"])
+            if self.state.get("fallback"):
+                note += "\n更换项目、文件范围或单测开关会关闭第三方兜底，需重新授权。"
             if cfg["auto_repair"]:
                 note += f"\n允许将筛查后的失败用例、异常摘要和项目行号发回同一接手会话，最多再调用 {ws.MAX_REPAIRS} 次，消耗额外额度。"
             if not messagebox.askyesno(
@@ -352,7 +398,7 @@ class WorkspaceWindow:
             )
             if report["ok"] and record and attempt == record["id"]:
                 try:
-                    _, _, diff = ws.review(self.folder, self.state)
+                    live, proposed, diff = ws.review(self.folder, self.state)
                     ready = True
                     status = "检查通过，请审阅以下改动"
                 except Fault as exc:
@@ -371,29 +417,121 @@ class WorkspaceWindow:
             w.destroy()
             self.win.grab_set()
 
-        def merge():
+        def refresh_result(message):
+            close()
+            self.state = load(self.folder / "state.json")
+            self.files = {
+                n: key
+                for key in ("editable", "reference", "create")
+                for n in self.state["workspace"].get(key, [])
+            }
+            self.refresh()
+            self.status.config(text=message, fg=TEAL)
+            self.chats.update()
+
+        def discard():
             if not messagebox.askyesno(
-                "合入项目", "确认将审阅过的改动写回项目？会先备份原文件。", parent=w
+                "丢弃本轮副本",
+                "取消这次待合入改动？已写入的文件不会回滚，历史记录按保留规则清理。",
+                parent=w,
             ):
                 return
             try:
-                count = ws.apply_review(self.folder, self.token, record, sha(diff))
+                ws.discard(self.folder, self.token, attempt)
             except (OSError, ValueError, Fault) as exc:
                 self.error(exc)
                 return
-            close()
-            self.state = load(self.folder / "state.json")
-            self.refresh()
-            self.status.config(
-                text=f"已合入 {count} 个文件，备份位于接力副本目录。", fg=TEAL
-            )
+            refresh_result("已丢弃本轮副本，项目授权保留。")
+            if not self.state.get("workspace_attempt"):
+                self.review_button.pack_forget()
+
+        def merge():
+            chosen = [paths[i] for i in listing.curselection()]
+            if not chosen:
+                return messagebox.showinfo("合入项目", "请至少选择一个文件。", parent=w)
+            if not messagebox.askyesno(
+                "确认合入",
+                f"将以下 {len(chosen)} 个文件写回项目，已存在的文件会先备份。未选改动将继续保留。\n\n"
+                + "\n".join(chosen[:12])
+                + ("…" if len(chosen) > 12 else ""),
+                parent=w,
+            ):
+                return
+            action.config(state="disabled", text="正在验证…")
+            drop.config(state="disabled")
+            w.protocol("WM_DELETE_WINDOW", lambda: None)
+
+            def done(result):
+                if not w.winfo_exists():
+                    return
+                if isinstance(result, Exception):
+                    action.config(state="normal", text="合入所选")
+                    drop.config(state="normal")
+                    w.protocol("WM_DELETE_WINDOW", close)
+                    self.error(result)
+                    return
+                refresh_result(
+                    f"已合入 {result} 个文件，剩余 {len(paths) - result} 个待审阅。"
+                )
+
+            def work():
+                try:
+                    result = ws.apply_review(
+                        self.folder, self.token, record, sha(diff), chosen
+                    )
+                except Exception as exc:
+                    result = exc
+                self.chats.panel.q.put((done, result))
+
+            threading.Thread(target=work, daemon=True).start()
 
         w.protocol("WM_DELETE_WINDOW", close)
         body = card(w, expand=True, padx=16, pady=16)
         bar = row(body)
         left(label(bar, status, 15, TEAL if ready else AMBER, True))
+        if self.state.get("workspace_merged") != attempt:
+            drop = right(button(bar, "丢弃本轮副本", discard))
         if ready:
-            right(button(bar, "合入项目", merge, True), 0)
+            action = right(button(bar, "合入所选", merge, True), 0)
+            paths = [k for k in proposed if proposed[k] != live.get(k)]
+            tools = row(body, (10, 4))
+            summary = left(label(tools, "", 13, MUTED))
+            box = row(body)
+            listing = tk.Listbox(
+                box,
+                selectmode="multiple",
+                exportselection=False,
+                height=min(len(paths), 5),
+                bd=0,
+                highlightthickness=0,
+                selectbackground="#e3edff",
+                selectforeground=BLUE,
+            )
+            scroll = tk.Scrollbar(box, command=listing.yview)
+            scroll.pack(side="right", fill="y")
+            listing.config(yscrollcommand=scroll.set)
+            listing.pack(fill="x", expand=True)
+
+            def update(event=None):
+                selected = set(listing.curselection())
+                summary.config(
+                    text=f"已选 {len(selected)} / {len(paths)}    ·    点击切换，部分合入按授权复测"
+                )
+                action.config(state="normal" if selected else "disabled")
+
+            for key in paths:
+                listing.insert(
+                    "end", ("  修改    " if key in live else "  新建    ") + key
+                )
+            listing.bind("<<ListboxSelect>>", update)
+
+            def select(all_files):
+                (listing.select_set if all_files else listing.select_clear)(0, "end")
+                update()
+
+            right(button(tools, "全选", lambda: select(True)))
+            right(button(tools, "清空选择", lambda: select(False)))
+            select(True)
         if os.name == "nt":
             right(button(bar, "打开副本", lambda: os.startfile(folder)))
         display = reader(body)

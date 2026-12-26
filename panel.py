@@ -12,7 +12,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox
 
 from activity import Activity
-from chat_panel import Chats
+from chat_panel import FALLBACK_ERRORS, Chats, fallback_dialog
 from project_panel import ProjectWindow
 from relay import (
     HOME,
@@ -123,10 +123,12 @@ def open_folder(path):
 
 
 def reason(kind):
-    return WHY.get(kind, kind)
+    return WHY.get(kind, FALLBACK_ERRORS.get(kind, kind))
 
 
 def engine_name(name):
+    if name == "fallback":
+        return "第三方"
     return "自动" if name == "auto" else name.title()
 
 
@@ -216,6 +218,14 @@ class Panel:
         options = shell.body
         line = row(options, (0, 11))
         left(label(line, "接力策略", 16, INK, True))
+        self.fallback = None
+        self.extra = left(
+            button(
+                line,
+                "第三方兜底",
+                lambda: fallback_dialog(self.r, self.fallback, self.set_fallback),
+            )
+        )
         self.repair = tk.BooleanVar(value=False)
         right(
             check(line, "格式或验收失败时，每步自动重试一次（消耗额度）", self.repair),
@@ -361,7 +371,13 @@ class Panel:
         self.required.delete(0, "end")
         self.required.insert(0, "GPa")
 
+    def set_fallback(self, config):
+        self.fallback = config
+        self.extra.config(text="兜底已开启" if config else "第三方兜底")
+        self.consent.set(False)
+
     def clear(self):
+        self.set_fallback(None)
         self.files = {}
         self.chosen.config(text="可选  ·  UTF-8 文本或代码")
         self.consent.set(False)
@@ -531,7 +547,7 @@ class Panel:
     def submit(self):
         if not self.consent.get():
             return messagebox.showinfo("AI Relay", "请先确认本次任务的共享范围。")
-        self.start(self.task())
+        self.start(self.task(), fallback=self.fallback)
 
     def import_json(self):
         path = filedialog.askopenfilename(
@@ -554,9 +570,10 @@ class Panel:
         ):
             self.start(spec)
 
-    def start(self, spec):
+    def start(self, spec, *, fallback=None):
         try:
-            root = create(spec)
+            root = create(spec, fallback=fallback)
+            self.set_fallback(None)
             launch(root)
             self.consent.set(False)
             self.filter.current(0)
@@ -603,7 +620,9 @@ class Panel:
                 with tempfile.TemporaryDirectory() as folder:
                     windows = Engines().probe(name, Path(folder))
                     left, reset = health(windows, time.time())
-                    item = dict(remaining_fraction=left, resets_at=reset)
+                    item = dict(
+                        remaining_fraction=left, resets_at=reset, windows=windows
+                    )
             except Fault as exc:
                 item = dict(error=exc.kind)
             except Exception:
@@ -620,6 +639,7 @@ class Panel:
                 item.get("remaining_fraction"),
                 item.get("resets_at"),
                 reason(item.get("error", "")),
+                item.get("windows", ()),
             )
         if self.refreshing:
             return
@@ -671,7 +691,7 @@ class Panel:
                 continue
             values = (
                 "  " + task["goal"][:48],
-                engine_name(s["engine"]),
+                engine_name(s["events"][-1]["engine"] if s["events"] else s["engine"]),
                 f"{s['step']} / {len(task['steps'])}",
                 s["switches"],
                 LABELS.get(status, status),

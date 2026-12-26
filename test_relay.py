@@ -95,11 +95,136 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.go()["status"], "done")
         self.assertEqual(self.f.calls, [("codex", 13), ("gemini", 13), ("gemini", 39)])
 
+    def test_explicit_task_fallback(self):
+        cfg = dict(url="http://127.0.0.1:11434/v1/chat/completions", model="local")
+        self.f.amounts.update(codex=0, gemini=0)
+        with mock.patch.object(
+            engines.Fallback,
+            "ask",
+            side_effect=['{"content":"39"}', '{"content":"44"}'],
+        ) as ask:
+            self.root = create(dict(task(), fallback=cfg), self.base)
+            self.assertEqual(self.go()["status"], "waiting")
+            ask.assert_not_called()
+            self.root = create(dict(task(), first="auto"), self.base, fallback=cfg)
+            result = self.go()
+        self.assertEqual(result["status"], "done")
+        self.assertEqual(ask.call_count, 2)
+        self.assertEqual(
+            [a["engine"] for a in result["accepted"]], ["fallback", "fallback"]
+        )
+        self.assertEqual(self.f.calls, [])
+
+    def test_fallback_never_runs_on_stale_cooldown(self):
+        cfg = dict(url="http://127.0.0.1:11434/v1/chat/completions", model="local")
+        self.root = create(task(), self.base, fallback=cfg)
+        self.f.amounts.update(codex=0, gemini=0)
+        with (
+            mock.patch.object(engines.Fallback, "ask") as ask,
+            mock.patch("relay.both_empty", return_value=False),
+        ):
+            self.assertEqual(self.go()["status"], "waiting")
+            ask.assert_not_called()
+
+    def test_fallback_limits(self):
+        for url in (
+            "http://example.com/v1/chat/completions",
+            "https://example.com/other",
+            "http://localhost:99999/chat/completions",
+            "https://example.com/chat/completions?data=foo",
+        ):
+            with self.assertRaises(Fault):
+                engines.Fallback(dict(url=url, model="m"))
+        with (
+            mock.patch.dict(os.environ, {"AI_RELAY_FALLBACK_URL": ""}),
+            self.assertRaisesRegex(Fault, "fallback_auth"),
+        ):
+            engines.Fallback(
+                dict(url="https://example.com/v1/chat/completions", model="m")
+            ).ask("answer")
+        f = engines.Fallback(
+            dict(url="http://127.0.0.1:11434/v1/chat/completions", model="m")
+        )
+        with mock.patch("http.client.HTTPConnection") as http:
+            with self.assertRaisesRegex(Fault, "sensitive"):
+                f.ask(fake_bearer())
+            http.assert_not_called()
+            response = http.return_value.getresponse.return_value
+            response.status = 302
+            with self.assertRaisesRegex(Fault, "fallback_http"):
+                f.ask("hello")
+            response.status = 200
+            response.read.return_value = json.dumps(
+                {
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": "ok",
+                                "tool_calls": [{}],
+                            },
+                        }
+                    ]
+                }
+            )
+            with self.assertRaisesRegex(Fault, "fallback_response"):
+                f.ask("hello")
+            self.assertEqual(f.messages, [])
+
+    @unittest.skipIf(hasattr(sys, "_relay_test_temp"), "requires host loopback")
+    def test_loopback_fallback_transcript(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        requests = []
+
+        class Local(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                payload = json.loads(
+                    self.rfile.read(int(self.headers["Content-Length"]))
+                )
+                requests.append((self.path, self.headers.get("Authorization"), payload))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(
+                    b'{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]}'
+                )
+
+        with HTTPServer(("127.0.0.1", 0), Local) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                client = engines.Fallback(
+                    dict(
+                        url=f"http://127.0.0.1:{server.server_port}/v1/chat/completions",
+                        model="local",
+                    )
+                )
+                with mock.patch.dict(os.environ, {"AI_RELAY_FALLBACK_KEY": "unused"}):
+                    for prompt in ("draft", "correction"):
+                        self.assertEqual(client.ask(prompt), "ok")
+            finally:
+                server.shutdown()
+                thread.join(2)
+        path, auth, payload = requests[-1]
+        self.assertEqual(path, "/v1/chat/completions")
+        self.assertIsNone(auth)
+        self.assertNotIn("tools", payload)
+        self.assertEqual(
+            [m["content"] for m in payload["messages"]], ["draft", "ok", "correction"]
+        )
+
     def test_both_directions(self):
         for a, b in [("codex", "gemini"), ("gemini", "codex")]:
             self.f = Fake()
             self.root = create(dict(task(), first=a), self.base)
-            self.f.outcomes = [lambda provider=a: self.f.amounts.update({provider: 0.03})]
+            self.f.outcomes = [
+                lambda provider=a: self.f.amounts.update({provider: 0.03})
+            ]
             s = self.go()
             self.assertEqual(self.f.calls, [(a, 13), (b, 39)])
             self.assertEqual(s["epoch"], 1)
@@ -108,7 +233,10 @@ class Tests(unittest.TestCase):
 
     def test_weekly(self):
         def w(x):
-            return dict(status="ok",remaining_fraction=x,fetched_at=1200,resets_at=2000)
+            return dict(
+                status="ok", remaining_fraction=x, fetched_at=1200, resets_at=2000
+            )
+
         self.assertEqual(health([w(0.8), w(0.03)], 1201)[0], 0.03)
         self.assertIsNone(health([w(0.02)], 1700)[0])
 
@@ -131,7 +259,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(s["status"], "done")
         self.assertEqual(self.f.calls, [("codex", 13), ("codex", 39), ("gemini", 39)])
 
-    @unittest.skipIf(hasattr(sys,"_relay_test_temp"),"requires a host process tree")
+    @unittest.skipIf(hasattr(sys, "_relay_test_temp"), "requires a host process tree")
     def test_real_job_tree(self):
         target = self.base / "heartbeat"
         child = "import time,pathlib\nwhile True:\n pathlib.Path('heartbeat').write_text(str(time.time()))\n time.sleep(.04)"
@@ -150,7 +278,7 @@ class Tests(unittest.TestCase):
         time.sleep(0.3)
         self.assertEqual(target.stat().st_mtime_ns, size)
 
-    @unittest.skipIf(hasattr(sys,"_relay_test_temp"),"requires a host subprocess")
+    @unittest.skipIf(hasattr(sys, "_relay_test_temp"), "requires a host subprocess")
     def test_timeout(self):
         with self.assertRaisesRegex(Fault, "timeout"):
             run(
@@ -203,7 +331,7 @@ class Tests(unittest.TestCase):
         ):
             with self.assertRaises(Fault):
                 filename(f)
-        self.f.outcomes = [json.dumps({"content":fake_bearer()})]
+        self.f.outcomes = [json.dumps({"content": fake_bearer()})]
         self.assertEqual(self.go()["reason"], "sensitive")
         self.assertFalse(list((self.root / "quarantine").iterdir()))
 
@@ -287,7 +415,9 @@ class Tests(unittest.TestCase):
             validate(
                 dict(
                     task(),
-                    steps=[dict(file="value.txt", instruction="x", regex=["[unclosed"])],
+                    steps=[
+                        dict(file="value.txt", instruction="x", regex=["[unclosed"])
+                    ],
                 )
             )
         validate(dict(task(), max_bytes=128000, gemini_model="gemini-4-hydrogen"))
@@ -310,8 +440,9 @@ class Tests(unittest.TestCase):
             self.assertEqual(default_home(), self.base / "custom_home")
             self.assertEqual(engines.binary("codex"), str(fake_bin))
             self.assertEqual(engines.Engines().model, "gemini-4-hydrogen")
-        with mock.patch("engines.run", return_value=(0, "not-json", "")), mock.patch(
-            "engines.binary", return_value="agy"
+        with (
+            mock.patch("engines.run", return_value=(0, "not-json", "")),
+            mock.patch("engines.binary", return_value="agy"),
         ):
             self.assertEqual(engines.Engines().probe("gemini", self.base), [])
 
@@ -328,10 +459,14 @@ class Tests(unittest.TestCase):
             'api_key = os.getenv("OPENAI_API_KEY")',
             "secret = os.environ.get('APP_SECRET')",
             'def connect(token: str = ""):',
-            'api_key = ' + '"<YOUR_KEY>"',
+            "api_key = " + '"<YOUR_KEY>"',
         ):
             self.assertEqual(check(ok_code), ok_code)
-        for bad_code in ('password = ' + '"MyRealPassword99"', "api_key=" + "'liveKey987654'",'secret = ' + '"re.compile(example)"'):
+        for bad_code in (
+            "password = " + '"MyRealPassword99"',
+            "api_key=" + "'liveKey987654'",
+            "secret = " + '"re.compile(example)"',
+        ):
             with self.assertRaises(Fault):
                 check(bad_code)
 

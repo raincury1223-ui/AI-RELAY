@@ -9,6 +9,7 @@ from tkinter import messagebox
 
 import desktop as d
 from context_panel import ContextWindow, caption
+from engines import binary, fallback_endpoint
 from handoff_context import DEFAULT, PROFILES
 from relay import Fault, exclusive, load
 from ui import (
@@ -29,6 +30,97 @@ from ui import (
 )
 from workspace_panel import ERRORS as WORKSPACE_ERRORS
 from workspace_panel import WorkspaceWindow
+
+
+def resume_command(state):
+    target = state.get("target")
+    ident = state.get("target_id")
+    if target not in d.NAMES or not isinstance(ident, str) or not d.ID.fullmatch(ident):
+        return ""
+    try:
+        exe = binary(target)
+    except Fault:
+        exe = "codex" if target == "codex" else "agy"
+    args = "resume" if target == "codex" else "--conversation"
+    if os.name == "nt":
+        command = "& '" + exe.replace("'", "''") + "'"
+    else:
+        import shlex
+
+        command = shlex.quote(exe)
+    return f"{command} {args} {ident}"
+
+
+FALLBACK_ERRORS = {
+    "fallback": "双端额度耗尽，使用已授权的第三方接口",
+    "fallback_auth": "请配置与此接口一致的地址和密钥环境变量",
+    "fallback_config": "请填写有效模型和完整接口地址，远程地址仅支持 HTTPS",
+    "fallback_http": "第三方接口返回错误，已停止",
+    "fallback_response": "第三方接口超时或回复不完整，已停止",
+    "fallback_complete": "第三方续答已保存，请查看结果后恢复监听",
+}
+
+
+def fallback_dialog(parent, current, save):
+    w = tk.Toplevel(parent, bg="#f3f5fb")
+    w.title("AI Relay  ·  第三方兜底")
+    w.transient(parent)
+    w.grab_set()
+    body = card(w, expand=True, padx=18, pady=18)
+    heading(body, "第三方兜底", "仅当 Codex 和 Gemini 均确认额度为零时使用，默认关闭。")
+    enabled = tk.BooleanVar(value=bool(current))
+    left(check(row(body), "允许本次任务或所选会话使用以下接口", enabled))
+    fields = {}
+    current = current or {}
+    for key, title, default in (
+        (
+            "url",
+            "完整 Chat Completions 地址",
+            "http://127.0.0.1:11434/v1/chat/completions",
+        ),
+        ("model", "模型名称", ""),
+    ):
+        label(body, title, 14, INK, True).pack(anchor="w", pady=(14, 6))
+        field = entry(body)
+        field.configure(width=56)
+        field.insert(0, current.get(key, default))
+        field.pack(fill="x", ipady=6)
+        fields[key] = field
+    label(
+        body,
+        "将把选定上下文、文件和必要的修复摘要发送给此服务，可能产生费用。桌面续答完成后暂停监听。仅支持本机回环地址或 HTTPS。远程服务须在启动前设置 AI_RELAY_FALLBACK_URL 和 AI_RELAY_FALLBACK_KEY。请勿在地址中填写密钥。",
+        13,
+        MUTED,
+        wraplength=468,
+        justify="left",
+    ).pack(anchor="w", pady=16)
+
+    def confirm():
+        config = None
+        try:
+            if enabled.get():
+                config = {k: field.get().strip() for k, field in fields.items()}
+                fallback_endpoint(config)
+                if not messagebox.askyesno(
+                    "确认共享范围",
+                    f"允许向以下地址发送所选内容及后续更新？\n{config['url']}\n模型  {config['model']}",
+                    parent=w,
+                ):
+                    return
+            save(config)
+            w.destroy()
+        except (Fault, ValueError, OSError) as exc:
+            reason = getattr(exc, "kind", "changed")
+            messagebox.showwarning(
+                "AI Relay",
+                FALLBACK_ERRORS.get(reason, "配置无效或会话已变化"),
+                parent=w,
+            )
+
+    bar = row(body)
+    right(button(bar, "保存设置", confirm, True), 0)
+    right(button(bar, "取消", w.destroy))
+    return w
 
 
 def start_monitor():
@@ -97,7 +189,8 @@ class Chats:
         self.next_list = 0
         tools = heading(tab, "桌面聊天", "仅在已授权的对话因订阅额度耗尽而中断时接手。")
         self.reload = right(button(tools, "刷新列表", self.refresh))
-        self.project = right(button(tools, "工作环境", self.workspace_dialog), 0)
+        self.project = right(button(tools, "工作环境", self.workspace_dialog))
+        self.extra = right(button(tools, "第三方兜底", self.third_dialog))
         main = card(tab, expand=True)
         bar = row(main)
         left(label(bar, "查找会话", 14, INK, True))
@@ -124,7 +217,8 @@ class Chats:
         bottom = card(tab, expand=True, pady=(14, 0))
         bar = row(bottom)
         left(label(bar, "接手续答", 16, INK, True))
-        self.copy = right(button(bar, "复制续答", self.copy_answer), 0)
+        self.copy = right(button(bar, "复制续答", self.copy_answer))
+        self.copy_cmd = right(button(bar, "复制续聊命令", self.copy_resume))
         self.status = tk.StringVar()
         label(
             bottom,
@@ -231,11 +325,39 @@ class Chats:
         )
         self.detail()
 
+    def third_dialog(self):
+        selected = self.tree.selection()
+        if not selected:
+            return
+        source, ident, enabled, _, state, _ = self.records[selected[0]]
+        folder = d.path_for(source, ident)
+        if not enabled or not (folder / "enabled").exists():
+            return
+        token = (folder / "enabled").read_text()
+
+        def save(config):
+            d.set_fallback(folder, token, config)
+            self.update()
+
+        return fallback_dialog(self.root, state.get("fallback"), save)
+
     def detail(self):
         selected = self.tree.selection()
         key = selected[0] if selected else None
         answer = ""
+        self.command = (
+            resume_command(self.records[key][4]) if key in self.records else ""
+        )
+        self.copy_cmd.config(state="normal" if self.command else "disabled")
         self.resume.pack_forget()
+        self.extra.config(
+            state="normal"
+            if key in self.records and self.records[key][2]
+            else "disabled",
+            text="兜底已开启"
+            if key in self.records and self.records[key][4].get("fallback")
+            else "第三方兜底",
+        )
         self.settings.config(state="normal" if key in self.records else "disabled")
         self.project.config(
             state="normal"
@@ -283,6 +405,7 @@ class Chats:
             if reason and flag:
                 text += "  ·  " + {
                     **WORKSPACE_ERRORS,
+                    **FALLBACK_ERRORS,
                     "dispatch_interrupted": "派单中断，请核对目标会话",
                     "handoff_limit": "已达到连续接力上限",
                     "linked": "接手会话已有独立监听",
@@ -361,6 +484,16 @@ class Chats:
         self.update()
         if message:
             messagebox.showwarning("AI Relay", message)
+
+    def copy_resume(self):
+        if self.command:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(self.command)
+            self.status.set(
+                "已复制续聊命令，粘贴到 PowerShell 即可继续原接手会话。"
+                if os.name == "nt"
+                else "已复制续聊命令，请粘贴到终端。"
+            )
 
     def copy_answer(self):
         text = self.answer.get("1.0", "end-1c").strip()

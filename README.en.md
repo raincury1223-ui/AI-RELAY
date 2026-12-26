@@ -40,7 +40,7 @@ python -B -m unittest discover -v
 python -B panel.py
 ```
 
-The sidebar queries each provider separately and shows the lowest remaining fraction across its quota windows and the associated reset time. By default, the visible dashboard refreshes every five minutes. You can turn this off in the sidebar. Your preference is saved locally. If a CLI is not on `PATH`, point `AI_RELAY_CODEX_BIN` or `AI_RELAY_AGY_BIN` to the executable (or save the `codex.exe` path in `codex.path` in the project root). Run `agy models` to check available models: the adapter defaults to `gemini-4-neon-high`, and you can override it via `AI_RELAY_GEMINI_MODEL` (for example `gemini-4-hydrogen`) or per task with `"gemini_model"` in `TASK.json`.
+The sidebar queries each provider separately and shows the lowest remaining fraction across its quota windows and the associated reset time. When available, separate rows show the five-hour and seven-day balances and their local reset times. By default, the visible dashboard refreshes every five minutes. You can turn this off in the sidebar. Your preference is saved locally. If a CLI is not on `PATH`, point `AI_RELAY_CODEX_BIN` or `AI_RELAY_AGY_BIN` to the executable (or save the `codex.exe` path in `codex.path` in the project root). Run `agy models` to check available models: the adapter defaults to `gemini-4-neon-high`, and you can override it via `AI_RELAY_GEMINI_MODEL` (for example `gemini-4-hydrogen`) or per task with `"gemini_model"` in `TASK.json`.
 
 ## Two ways to hand off work
 
@@ -63,17 +63,19 @@ Use **Project files (项目资料)** to review or remove selected UTF-8 files, i
 | Handoff limit | `"max_handoffs": 4` | Choose 0–16. A required switch beyond the limit pauses the task. |
 | Retry invalid output | `"auto_repair": true` | Off by default. Allows one additional attempt per step after a format or validation failure. This uses quota. |
 
-If neither provider has a confirmed positive fraction at automatic selection, AI Relay waits when both are exhausted and otherwise pauses. Retries start from the last accepted inputs. Rejected drafts stay local. When enabled, this option includes `contains`, `not_contains` and `min_chars` in the request. The `exact` and `regex` checks stay local.
+If neither provider has a confirmed positive fraction at automatic selection, AI Relay waits by default when both are exhausted and otherwise pauses. Retries start from the last accepted inputs. Rejected drafts stay local. When enabled, this option includes `contains`, `not_contains` and `min_chars` in the request. The `exact` and `regex` checks stay local.
 
 Each step produces a complete new version of one file. AI Relay saves a snapshot after validation and passes the latest accepted version to the next worker. It supports `min_chars`, `contains`, `not_contains` (e.g., blocking `TODO`), multiline `regex`, optional `exact` matches, and automatic Python or JSON syntax validation. Generated code is never executed. New dashboard tasks default to a 256 KB budget. Choose 64, 128, 256 or 512 KB in **Context (上下文)**. Imported JSON still defaults to 64,000 bytes and accepts up to 512,000 via `max_bytes`. The limit applies separately to the task definition, each request and each output. If a request is too large, AI Relay compacts its step log and JSON layout first. If it still exceeds the budget, the task pauses without truncating files.
 
-AI Relay checks quota between steps. If quota runs out mid-step, the other provider can retry the unfinished step. If both are exhausted, the worker waits and checks again. Temporary HTTP 429 errors get limited retries. Sign-in issues, approval requests, and timeouts pause the task.
+AI Relay checks quota between steps. If quota runs out mid-step, the other provider can retry the unfinished step. If both are exhausted, the worker waits and checks again by default. Temporary HTTP 429 errors get limited retries. Sign-in issues, approval requests, and timeouts pause the task.
 
 ### Desktop chats
 
-In **Desktop chats (桌面聊天)**, select a conversation, click **Enable automatic handoff (开启自动接力)**, and confirm what you want to share. The switch is off by default. A new turn must fail due to subscription exhaustion, the quota check must confirm exhaustion, and the other provider must have quota available.
+In **Desktop chats (桌面聊天)**, select a conversation, click **Enable automatic handoff (开启自动接力)**, and confirm what you want to share. The switch is off by default. By default, a new turn must fail due to subscription exhaustion, the quota check must confirm exhaustion, and the other provider must have quota available.
 
 Search by title or ID, or check **Enabled only (只看已开启)**. Enabled chats stay at the top, even when no longer in the recent list. The visible chat page refreshes the list every minute.
+
+Once a receiver session ID is available, click **Copy resume command (复制续聊命令)** and paste it into PowerShell. It targets the exact session with `codex resume` or `agy --conversation`.
 
 #### Handoff context
 
@@ -104,11 +106,11 @@ If Codex finishes a currency formatter and runs out of quota, Gemini can add a t
 
 1. In **Desktop chats**, select the original enabled chat and open **Workspace (工作环境)**. Pick the project root. Select files manually or use **Import Git list (导入 Git 清单)** to load the currently tracked paths. Review the list before saving. New paths require another import. Untracked files and Git history are excluded.
 2. Optionally enable **Run unittest in a Windows container** and click **Save authorization (保存授权)**. Check the outgoing text and files in **Handoff context → Local preview**. Enable **Continuous handoff** separately to follow the receiving chat.
-3. At dispatch, AI Relay rereads the selected files on disk and includes pending edits that passed validation. The receiver returns full replacements. AI Relay validates them on a copy. Review **Diff and test results (差异与测试结果)** before selecting **Merge into project (合入项目)**. AI Relay checks for conflicting changes and backs up the affected files before writing them individually. If a multi-file merge stops midway, check the backup and the files already written.
+3. At dispatch, AI Relay rereads the selected files on disk and includes pending edits that passed validation. The receiver returns full replacements. AI Relay validates them on a copy. Review **Diff and test results (差异与测试结果)** before selecting **Merge selected (合入所选)**. AI Relay checks for conflicting changes and backs up the affected files before writing them individually. If a multi-file merge stops midway, check the backup and the files already written.
 
 ![Workspace authorization and file preview](docs/images/workspace.png)
 
-- Select up to 128 files with 768,000 bytes of UTF-8 text. Complete files and the latest user request take priority over older messages. Requests exceeding the budget are blocked. AI Relay does not create new source files, transfer a terminal or virtual environment, or execute commands supplied by the model.
+- Select up to 128 files with 768,000 bytes of UTF-8 text. Complete files and the latest user request take priority over older messages. Requests exceeding the budget are blocked. AI Relay does not expand the approved file list on its own, transfer a terminal or virtual environment, or execute commands supplied by the model.
 - Both editable and read-only text are sent in full. Git import defaults tests, Markdown, docs and examples to read-only. `LICENSE` and `.gitignore` must be read-only. PNG and ICO resources have an additional 8 MiB budget. Local copies retain the original bytes for validation and testing. Models receive only the relative paths, sizes and SHA-256 digests of these assets. Unsupported paths, links or suspected credentials stop the import.
 - Automatic tests run only when the receiver proposes an actual change. AI Relay reports skipped GUI, process-tree and nested container tests that require the host. Run `python -B -m unittest discover -v` on the host for the complete suite.
 - With tests enabled, select **Repair and retest on failure (失败后自动修复并复测)** and save authorization. On failure the same receiving session gets up to five test names, exception types, screened first-line messages and line references within the selected files. Raw logs stay local. Check that your tests do not expose private data in error messages.
@@ -116,6 +118,21 @@ If Codex finishes a currency formatter and runs out of quota, Gemini can add a t
 - Workspace requests to Gemini above 156,000 bytes are sent in batches in one new conversation. AI Relay checks the receipt for each batch before sending the next, then submits the development task. Missing receipts, a changed session ID or revoked authorization stop the transfer. This consumes additional time and quota. Provider context limits still apply.
 - Default checks cover file scope and applicable Python and JSON syntax. Optional tests run in a [Windows AppContainer](https://learn.microsoft.com/en-us/windows/win32/secauthz/implementing-an-appcontainer) with a temporary CPython runtime and standard library. Include read-only `test*.py` files discoverable by `unittest` and any necessary package files. Third-party dependencies are unavailable. The test process has a 20-second timeout, a 384 MiB memory limit and no network capabilities. Container errors, timeouts, failed tests and empty suites block merging. Always review generated code.
 - The binding applies only to this chat and its authorized chain. **Detach (解除绑定)** stops future file sharing. Snapshots, results, logs and backups remain in plaintext under `%LOCALAPPDATA%\AI-Relay\desktop\<chat>\workspaces\`. Review pending changes before replacing the scope.
+
+#### Reviewing and keeping drafts
+
+- **Merge selected** starts with all changes selected. Click a filename to toggle it. With tests enabled, partial merges rerun the suite against the selected combination. Failures block writes and leave `selection.txt` in the draft folder. Unselected edits remain pending. **Discard draft (丢弃本轮副本)** keeps authorization and already merged files.
+- **Reserve module (预留新模块)** allows individual, previously absent Python filenames in the project root, such as `pricing.py`. Start with an ASCII letter and use only letters, digits and underscores in the stem. Tests must be enabled with read-only test files. Approved new files become editable on merge. Existing files, tests and certain startup scripts are blocked.
+- Cleanup after project handoffs keeps the five latest copies, active repair history, pending proposals and all merge backups. It skips snapshots with modified content. Discarding a draft does not immediately erase it from disk.
+
+### Optional third provider
+
+Open **Third provider (第三方兜底)** under the new task strategy or an enabled desktop chat. It is off by default. Each managed task needs separate consent. Task JSON import and export do not carry consent. Desktop consent covers the selected chat and its chain. Changing the project, file scope or test switch clears it.
+
+1. Enter a complete OpenAI-compatible Chat Completions URL and model name. For local Ollama, use `http://127.0.0.1:11434/v1/chat/completions` with an installed model. Loopback requests omit the remote key.
+2. Remote services require HTTPS. Set `AI_RELAY_FALLBACK_URL` to the exact URL and `AI_RELAY_FALLBACK_KEY` to the provider key before starting the dashboard and monitor. Restart existing processes to pick up new environment variables. Keep keys out of URLs, tasks and the repository.
+3. Review what you share. The service receives selected context, project text and applicable repair summaries, and may charge for requests. Both primary providers must report zero available quota on fresh checks. A single exhausted provider, transient throttling or unknown or stale readings cannot trigger this route.
+4. The endpoint must return a complete non-streaming text response. Redirects, tool calls and incomplete replies are rejected. Workspace permissions, configured tests and manual merge still apply. No CLI session ID is created. Desktop monitoring pauses after the reply so you can review it and rearm the chat.
 
 ## Background operation and privacy
 

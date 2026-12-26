@@ -12,7 +12,7 @@ import time
 import uuid
 from pathlib import Path
 
-from engines import Engines
+from engines import Engines, Fallback, fallback_endpoint
 from guard import Fault
 
 if os.name == "nt":
@@ -224,8 +224,10 @@ def validate(t):
     check(encode(t), max_bytes=max_bytes)
 
 
-def create(t, base=None):
+def create(t, base=None, *, fallback=None):
     validate(t)
+    if fallback is not None:
+        fallback_endpoint(fallback)
     root = (base or HOME / "runs") / (
         time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     )
@@ -250,6 +252,8 @@ def create(t, base=None):
         waits=0,
         events=[],
     )
+    if fallback is not None:
+        s["fallback"] = fallback
     write(root / "STATE.json", encode(s))
     return root
 
@@ -360,6 +364,18 @@ def health(windows, now):
     return low, reset
 
 
+def both_empty(engines, cwd, clock=time.time):
+    # Never route private context on cached cooldowns, unknown windows or stale resets.
+    rows = [engines.probe(name, cwd) for name in NAMES]
+    now = clock()
+    return all(
+        windows
+        and health(windows, now)[0] == 0
+        and all(health([w], now)[0] is not None for w in windows)
+        for windows in rows
+    )
+
+
 def parse_step_line(line, default_file):
     """Parse an optional `[target_file.ext] instruction` prefix in GUI step lines."""
     text = line.strip()
@@ -439,12 +455,17 @@ class Relay:
     def save(self, status, reason=""):
         s = self.s
         s.update(status=status, reason=reason)
+        provider = s["engine"]
+        if reason == "fallback":
+            provider = "fallback"
+        elif status in ("accepted", "done") and s["accepted"]:
+            provider = s["accepted"][-1]["engine"]
         s["events"].append(
             dict(
                 at=int(self.clock()),
                 status=status,
                 step=s["step"],
-                engine=s["engine"],
+                engine=provider,
                 epoch=s["epoch"],
                 reason=reason,
             )
@@ -472,8 +493,9 @@ class Relay:
             self.history.append(note)
             write(self.root / "HANDOFF.md", note)
 
-    def commit(self, content):
+    def commit(self, content, provider=None):
         s = self.s
+        provider = provider or s["engine"]
         i = s["step"]
         step = self.t["steps"][i]
         max_bytes = _task_max_bytes(self.t)
@@ -486,7 +508,7 @@ class Relay:
             "# Step %d passed\nEngine %s · epoch %d\nFile %s · SHA256 %s\nIndependent checks passed. Next step %s. No pending actions.\n"
             % (
                 i + 1,
-                s["engine"],
+                provider,
                 s["epoch"],
                 step["file"],
                 sha(content),
@@ -500,7 +522,7 @@ class Relay:
                 id=item,
                 sha=sha(content),
                 note_sha=sha(note),
-                engine=s["engine"],
+                engine=provider,
                 epoch=s["epoch"],
             )
         )
@@ -647,22 +669,30 @@ class Relay:
                     self.save("handoff", "quota" if left == 0 else "low")
                     continue
                 if left == 0 and alt == 0:
-                    if s["waits"] >= 8:
-                        raise Fault("wait_limit")
-                    s.update(
-                        wake=max(now + 10, min(cd[who], cd[other])),
-                        waits=s["waits"] + 1,
-                    )
-                    return self.save("waiting", "cooldown")
+                    if s.get("fallback"):
+                        with self.isolated() as cwd:
+                            if both_empty(self.engines, cwd, self.clock):
+                                who = "fallback"
+                    if who != "fallback":
+                        if s["waits"] >= 8:
+                            raise Fault("wait_limit")
+                        s.update(
+                            wake=max(now + 10, min(cd[who], cd[other])),
+                            waits=s["waits"] + 1,
+                        )
+                        return self.save("waiting", "cooldown")
             if (self.root / "pause").exists():
                 raise Fault("manual")
             request = prompt(t, s["step"], self.files, self.history, s.get("repair"))
-            self.save("running")
+            self.save("running", "fallback" if who == "fallback" else "")
             raw = None
             try:
-                with self.isolated() as cwd:
-                    raw = self.engines.run_step(who, request, cwd, 240)
-                self.commit(packet(raw, max_bytes=max_bytes))
+                if who == "fallback":
+                    raw = Fallback(s["fallback"]).ask(request)
+                else:
+                    with self.isolated() as cwd:
+                        raw = self.engines.run_step(who, request, cwd, 240)
+                self.commit(packet(raw, max_bytes=max_bytes), who)
             except Fault as e:
                 if raw and e.kind in ("format", "validation"):
                     write(

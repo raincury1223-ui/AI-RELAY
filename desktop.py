@@ -12,8 +12,19 @@ from pathlib import Path
 
 import handoff_context as hc
 import workspace
-from engines import Engines, codex_probe
-from relay import HOME, Fault, check, encode, exclusive, health, load, sha, write
+from engines import Engines, Fallback, codex_probe, fallback_endpoint
+from relay import (
+    HOME,
+    Fault,
+    both_empty,
+    check,
+    encode,
+    exclusive,
+    health,
+    load,
+    sha,
+    write,
+)
 
 BASE = HOME / "desktop"
 BRAIN = Path.home() / ".gemini/antigravity/brain"
@@ -401,6 +412,23 @@ def configure(
         write(folder / "state.json", encode(state))
 
 
+def set_fallback(folder, token, config):
+    with exclusive(folder):
+        state = load(folder / "state.json")
+        if (
+            not token
+            or (folder / "enabled").read_text() != token
+            or state["status"] == "sending"
+        ):
+            raise Fault("changed")
+        if config is None:
+            state.pop("fallback", None)
+        else:
+            fallback_endpoint(config)
+            state["fallback"] = config
+        write(folder / "state.json", encode(state))
+
+
 def has_followup(messages):
     latest = next((text for role, text in reversed(messages) if role == "user"), "")
     return bool(latest.strip()) and not hc.generated(latest)
@@ -470,7 +498,14 @@ def recover(folder, state):
             receipt.get("turn") == state["turn"]
             and receipt.get("source") == state["source"]
             and receipt.get("ident") == state["ident"]
-            and receipt.get("target") == OTHER[source]
+            and (
+                receipt.get("target") == OTHER[source]
+                or (
+                    receipt.get("target") == "fallback"
+                    and receipt.get("status") == "paused"
+                    and state.get("target") == "fallback"
+                )
+            )
         )
         if (
             valid
@@ -495,6 +530,8 @@ def recover(folder, state):
             )
             advance(state)
         elif valid and receipt.get("status") == "paused":
+            if receipt.get("reason") == "fallback_complete":
+                state["answer"] = check(receipt["answer"])
             for field in (
                 "workspace_attempt",
                 "workspace_history",
@@ -559,7 +596,7 @@ def continuation_prompt(folder, turn, messages, profile=hc.DEFAULT, pinned=""):
 
 
 def save_receipt(receipt, state):
-    local_only = {"pinned", "notes", "carry", "pending_carry", "workspace"}
+    local_only = {"fallback", "pinned", "notes", "carry", "pending_carry", "workspace"}
     write(
         receipt,
         encode({key: value for key, value in state.items() if key not in local_only}),
@@ -623,7 +660,15 @@ def process(folder, engines=None, inspect=None, simulation=False):
                 if left != 0:
                     raise Fault("quota_unconfirmed")
             remaining, _ = health(engines.probe(target, cwd), time.time())
-            if remaining is None or remaining <= 0:
+            fallback = None
+            if (
+                remaining == 0
+                and state.get("fallback")
+                and not simulation
+                and both_empty(engines, cwd)
+            ):
+                fallback = Fallback(state["fallback"])
+            elif remaining is None or remaining <= 0:
                 raise Fault("target_limit")
             if not flag.exists() or flag.read_text() != token:
                 return
@@ -659,6 +704,7 @@ def process(folder, engines=None, inspect=None, simulation=False):
             parts = None
             if (
                 live is not None
+                and fallback is None
                 and target == "gemini"
                 and len(prompt.encode()) > workspace.GEMINI_PART_BYTES
             ):
@@ -676,7 +722,7 @@ def process(folder, engines=None, inspect=None, simulation=False):
             state.pop("workspace_repairs", None)
             state.update(
                 status="sending",
-                target=target,
+                target="fallback" if fallback else target,
                 turn=turn,
                 simulation=simulation,
                 context_stats=bundle.stats,
@@ -688,7 +734,11 @@ def process(folder, engines=None, inspect=None, simulation=False):
                 def authorized():
                     return flag.exists() and flag.read_text() == token
 
-                if parts:
+                if not authorized():
+                    raise Fault("changed")
+                if fallback:
+                    new_id, result = None, fallback.ask(prompt)
+                elif parts:
                     new_id, result = engines.run_workspace_parts(
                         *parts, cwd, authorized
                     )
@@ -696,17 +746,24 @@ def process(folder, engines=None, inspect=None, simulation=False):
                     new_id, result = engines.run_step(
                         target, prompt, cwd, 240, conversation=True
                     )
-                if not ID.fullmatch(new_id) or not result.strip():
+                if (not fallback and not ID.fullmatch(new_id)) or not result.strip():
                     raise Fault("incomplete")
                 if live is not None:
-                    state["target_id"] = new_id
+                    if not fallback:
+                        state["target_id"] = new_id
 
                     def repair(prompt, attempt):
                         if not authorized():
                             raise Fault("changed")
-                        remaining, _ = health(engines.probe(target, cwd), time.time())
-                        if remaining is None or remaining <= 0:
-                            raise Fault("target_limit")
+                        if fallback:
+                            if not both_empty(engines, cwd):
+                                raise Fault("quota_unconfirmed")
+                        else:
+                            remaining, _ = health(
+                                engines.probe(target, cwd), time.time()
+                            )
+                            if remaining is None or remaining <= 0:
+                                raise Fault("target_limit")
                         if workspace.snapshot(state["workspace"]) != live:
                             raise Fault("workspace_conflict")
                         if not authorized():
@@ -714,6 +771,8 @@ def process(folder, engines=None, inspect=None, simulation=False):
                         state["workspace_repairs"] = attempt
                         save_receipt(receipt, state)
                         write(folder / "state.json", encode(state))
+                        if fallback:
+                            return fallback.ask(prompt)
                         session, reply = engines.run_step(
                             target, prompt, cwd, 240, conversation=True, resume=new_id
                         )
@@ -731,7 +790,16 @@ def process(folder, engines=None, inspect=None, simulation=False):
                         authorized,
                         repair=repair,
                     )
-                state.update(status="done", target_id=new_id, answer=check(result))
+                if not authorized():
+                    raise Fault("changed")
+                if fallback:
+                    state.update(
+                        status="paused",
+                        reason="fallback_complete",
+                        answer=check(result),
+                    )
+                else:
+                    state.update(status="done", target_id=new_id, answer=check(result))
             except Exception as exc:
                 state.update(
                     status="paused", reason=getattr(exc, "kind", type(exc).__name__)
@@ -741,6 +809,11 @@ def process(folder, engines=None, inspect=None, simulation=False):
                 advance(state)
             state.pop("pending_carry", None)
             write(folder / "state.json", encode(state))
+            if live is not None:
+                try:
+                    workspace.prune(folder, state)
+                except (OSError, ValueError, Fault):
+                    pass
             return state
 
 

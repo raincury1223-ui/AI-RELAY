@@ -4,6 +4,7 @@ import time
 import tkinter as tk
 
 from activity import UsageTrend
+from relay import health
 from ui import (
     BLUE,
     NAV,
@@ -48,6 +49,18 @@ def glyph(host, index):
     return c
 
 
+def window_details(windows, now):
+    lines = []
+    for minutes, name, fmt in ((300, "5h", "%H:%M"), (10080, "7天", "%m-%d %H:%M")):
+        group = [w for w in windows if w.get("window_minutes") == minutes]
+        level, reset = health(group, now)
+        if level is None:
+            continue
+        when = time.strftime(fmt, time.localtime(reset)) if reset else "时间未知"
+        lines.append(f"{name}   {level:.0%}   ·   {when} 重置")
+    return "\n".join(lines)
+
+
 class Meter:
     def __init__(self, host, name, color):
         self.color = color
@@ -57,7 +70,7 @@ class Meter:
         self.track = tk.Canvas(host, bg=NAV, highlightthickness=0, width=1, height=7)
         self.track.pack(fill="x")
         self.track.bind("<Configure>", lambda e: self.draw())
-        self.note = label(host, "暂未查询", 12, SUB)
+        self.note = label(host, "暂未查询", 12, SUB, justify="left")
         self.note.pack(anchor="w", pady=(5, 0))
         self.level = None
         self.trend = UsageTrend()
@@ -72,7 +85,7 @@ class Meter:
         if self.level:
             rounded(c, 0, 0, max(3, w * self.level), 7, 3, self.value["fg"])
 
-    def show(self, level, reset, error):
+    def show(self, level, reset, error, windows=()):
         self.level = level
         self.estimate.config(text=self.trend.record(level, reset))
         if level is None:
@@ -87,6 +100,9 @@ class Meter:
                 if reset
                 else "重置时间未知"
             )
+        details = window_details(windows, time.time())
+        if details and level is not None:
+            self.note.config(text=details)
         self.draw()
 
 

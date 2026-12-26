@@ -1,5 +1,6 @@
 """CLI adapters. Provider credentials are handled only by their official clients."""
 
+import http.client
 import json
 import os
 import queue
@@ -9,6 +10,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from guard import Fault, Job, run
 
@@ -249,6 +251,104 @@ def codex_step(prompt, cwd, timeout, conversation=False, *, resume=None):
             raise Fault("incomplete")
         return thread_id, answer
     return answer
+
+
+def fallback_endpoint(config):
+    """Validate the exact, user-approved Chat Completions destination."""
+    from relay import check
+
+    if not isinstance(config, dict) or set(config) != {"url", "model"}:
+        raise Fault("fallback_config")
+    url = check(config["url"], max_bytes=512)
+    model = check(config["model"], max_bytes=128)
+    if not re.fullmatch(
+        r"[a-zA-Z0-9][a-zA-Z0-9./:_-]{0,127}", model
+    ) or not re.fullmatch(
+        r"https?://[a-zA-Z0-9.-]+(?::[0-9]{1,5})?/(?:[a-zA-Z0-9_-]+/)*chat/completions",
+        url,
+    ):
+        raise Fault("fallback_config")
+    try:
+        dest = urlsplit(url)
+        if dest.port == 0:
+            raise Fault("fallback_config")
+    except ValueError:
+        raise Fault("fallback_config") from None
+    if dest.scheme != "https" and dest.hostname not in ("127.0.0.1", "localhost"):
+        raise Fault("fallback_config")
+    return dest
+
+
+class Fallback:
+    """Memory-only message history. No tool definitions, proxy or redirect handling."""
+
+    def __init__(self, config):
+        self.dest = fallback_endpoint(config)
+        self.config = config.copy()
+        self.messages = []
+
+    def ask(self, prompt):
+        from relay import check
+
+        dest = self.dest
+        local = dest.hostname in ("127.0.0.1", "localhost")
+        headers = {"Content-Type": "application/json"}
+        if not local:
+            key = os.environ.get("AI_RELAY_FALLBACK_KEY", "")
+            if not key or os.environ.get("AI_RELAY_FALLBACK_URL") != self.config["url"]:
+                raise Fault("fallback_auth")
+            headers["Authorization"] = "Bearer " + key
+        messages = self.messages + [
+            dict(role="user", content=check(prompt, max_bytes=1500000))
+        ]
+        body = check(
+            json.dumps(
+                dict(model=self.config["model"], messages=messages, stream=False),
+                ensure_ascii=False,
+            ),
+            max_bytes=4000000,
+        ).encode()
+        cls = (
+            http.client.HTTPSConnection
+            if dest.scheme == "https"
+            else http.client.HTTPConnection
+        )
+        conn = cls(dest.hostname, dest.port, timeout=120)
+        try:
+            conn.request("POST", dest.path, body, headers)
+            response = conn.getresponse()
+            if response.status != 200:
+                raise Fault("fallback_http")
+            data = response.read(2000001)
+            if len(data) > 2000000:
+                raise Fault("size")
+            choice = json.loads(data)["choices"][0]
+            msg = choice["message"]
+            if (
+                choice.get("finish_reason") != "stop"
+                or msg.get("role") != "assistant"
+                or msg.get("tool_calls")
+                or msg.get("function_call")
+            ):
+                raise Fault("fallback_response")
+            answer = check(msg["content"], max_bytes=1500000)
+            if not answer.strip():
+                raise Fault("fallback_response")
+        except (
+            OSError,
+            http.client.HTTPException,
+            ValueError,
+            KeyError,
+            IndexError,
+            AttributeError,
+            TypeError,
+            RecursionError,
+        ):
+            raise Fault("fallback_response") from None
+        finally:
+            conn.close()
+        self.messages = messages + [dict(role="assistant", content=answer)]
+        return answer
 
 
 class Engines:

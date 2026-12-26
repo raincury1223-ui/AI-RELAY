@@ -503,6 +503,259 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(state["reason"], "target_limit")
         self.assertEqual(len(self.prompts), 1)
 
+    def mixed_draft(self):
+        self.bind(dict(self.scope, tests=True, create=["extra.py"]))
+        self.edits["extra.py"] = "z = 3\n"
+        with patch.object(ws, "run_tests", return_value=(True, "ok")):
+            state = self.go()
+        self.assertIn("allowed_new_files", self.prompts[0])
+        self.assertFalse((self.root / "extra.py").exists())
+        return state, sha(ws.review(self.folder, state)[2])
+
+    def test_subset_merge_then_discard(self):
+        state, digest = self.mixed_draft()
+
+        def subset(path, *, report):
+            self.assertEqual((path / "lib/value.py").read_text(), "x = 1\n")
+            self.assertEqual((path / "extra.py").read_text(), "z = 3\n")
+            report.update(ran=2, skipped=0)
+            return True, "ok"
+
+        with patch.object(ws, "run_tests", side_effect=subset):
+            self.assertEqual(
+                ws.apply_review(
+                    self.folder,
+                    self.token,
+                    state["workspace_last"],
+                    digest,
+                    ["extra.py"],
+                ),
+                1,
+            )
+        updated = load(self.folder / "state.json")
+        self.assertIn("extra.py", updated["workspace"]["editable"])
+        remaining = ws.review(self.folder, updated)[2]
+        self.assertNotIn("extra.py", remaining)
+        self.assertIn("lib/value.py", remaining)
+        ws.discard(self.folder, self.token, updated["workspace_attempt"])
+        updated = load(self.folder / "state.json")
+        self.assertNotIn("workspace_last", updated)
+        self.assertTrue(updated["workspace"]["tests"])
+        self.assertEqual(self.file.read_text(), "x = 1\n")
+        self.assertEqual((self.root / "extra.py").read_text(), "z = 3\n")
+
+    def test_subset_blocks_broken_dependency(self):
+        state, digest = self.mixed_draft()
+        with (
+            patch.object(ws, "run_tests", return_value=(False, "missing module")),
+            self.assertRaisesRegex(Fault, "workspace_subset"),
+        ):
+            ws.apply_review(
+                self.folder,
+                self.token,
+                state["workspace_last"],
+                digest,
+                ["lib/value.py"],
+            )
+        self.assertEqual(self.file.read_text(), "x = 1\n")
+        self.assertFalse((self.root / "extra.py").exists())
+        for keys in ([], ["test_value.py"]):
+            with self.assertRaisesRegex(Fault, "workspace_denied"):
+                ws.apply_review(
+                    self.folder, self.token, state["workspace_last"], digest, keys
+                )
+
+    def test_new_module_scope_and_conflict(self):
+        for name in (
+            "test_new.py",
+            "lib/other.py",
+            "../bad.py",
+            "report.txt",
+            "setup.py",
+            "sitecustomize.py",
+        ):
+            with self.assertRaises(Fault):
+                ws.scope(**dict(self.scope, tests=True, create=[name]))
+        with self.assertRaisesRegex(Fault, "workspace_tests"):
+            ws.scope(**dict(self.scope, create=["extra.py"]))
+        state, digest = self.mixed_draft()
+        write(self.root / "extra.py", "y=17")
+        with self.assertRaisesRegex(Fault, "workspace_conflict"):
+            ws.apply_review(self.folder, self.token, state["workspace_last"], digest)
+        self.assertEqual((self.root / "extra.py").read_text(), "y=17")
+
+    def test_cleanup_retains_pending_backups_and_local_edits(self):
+        def fixture(index):
+            path = ws.artifact(self.folder, sha(str(index)))
+            data = {"lib/value.py": "x=1"}
+            for key in ("base", "result"):
+                ws.store_files(path / key, data)
+            write(
+                path / "report.json",
+                encode(dict(base=ws.hashes(data), result=ws.hashes(data))),
+            )
+            os.utime(path / "report.json", (1000000000 + index, 1000000000 + index))
+            return path
+
+        paths = [fixture(i) for i in range(8)]
+        ws.store_files(paths[1] / "backup-local", {"lib/value.py": "saved"})
+        write(paths[2] / "result/lib/value.py", "my edits")
+        ws.prune(self.folder, dict(workspace_last=dict(id=paths[0].name)))
+        self.assertTrue((paths[0] / "result/lib/value.py").exists())
+        self.assertFalse((paths[1] / "result").exists())
+        self.assertEqual((paths[1] / "backup-local/lib/value.py").read_text(), "saved")
+        self.assertEqual((paths[2] / "result/lib/value.py").read_text(), "my edits")
+        self.assertTrue(all((p / "result/lib/value.py").exists() for p in paths[3:]))
+
+    def test_resume_command_and_window_details(self):
+        import chat_panel
+        import sidebar
+
+        for name, verb in (("codex", "resume"), ("gemini", "--conversation")):
+            with patch.object(chat_panel, "binary", return_value="C:/Some dir/cli.exe"):
+                self.assertIn(
+                    verb + " " + self.ident,
+                    chat_panel.resume_command(dict(target=name, target_id=self.ident)),
+                )
+                self.assertFalse(
+                    chat_panel.resume_command(
+                        dict(target=name, target_id=self.ident + " & echo")
+                    )
+                )
+        windows = [
+            dict(
+                window_minutes=m,
+                status="ok",
+                fetched_at=1000,
+                resets_at=2000,
+                remaining_fraction=x,
+            )
+            for m, x in [(10080, 0.7), (300, 0.09)]
+        ]
+        text = sidebar.window_details(windows, 1001)
+        self.assertIn("9%", text.splitlines()[0])
+        self.assertIn("70%", text.splitlines()[1])
+        self.assertFalse(sidebar.window_details(windows, 2001))
+
+    def test_discard_rejects_stale_request(self):
+        state = self.go()
+        with self.assertRaisesRegex(Fault, "changed"):
+            ws.discard(self.folder, self.token, "0" * 64)
+        self.assertEqual(
+            load(self.folder / "state.json")["workspace_last"], state["workspace_last"]
+        )
+
+    def test_desktop_fallback_only_on_double_zero(self):
+        self.bind(dict(self.scope, tests=True, auto_repair=True))
+        d.set_fallback(
+            self.folder,
+            self.token,
+            dict(url="http://127.0.0.1:11434/v1/chat/completions", model="local"),
+        )
+        self.model.left["gemini"] = 0
+
+        def test_copy(path, *, report):
+            fixed = "x = 3" in (path / "lib/value.py").read_text()
+            report.update(
+                ran=1,
+                skipped=0,
+                issues=[]
+                if fixed
+                else [
+                    dict(
+                        test="test_value.check",
+                        kind="AssertionError",
+                        message="2 != 3",
+                        frames=[],
+                    )
+                ],
+            )
+            return fixed, "ok" if fixed else "failure"
+
+        answers = [
+            encode(dict(summary="draft", edits={"lib/value.py": f"x = {n}\n"}))
+            for n in (2, 3)
+        ]
+        with (
+            patch.object(d.Fallback, "ask", side_effect=answers) as ask,
+            patch.object(ws, "run_tests", side_effect=test_copy),
+        ):
+            state = self.go()
+            self.assertEqual(ask.call_count, 2)
+            self.assertIn("failed_tests", ask.call_args.args[0])
+        self.assertEqual(state["reason"], "fallback_complete")
+        self.assertEqual(state["target"], "fallback")
+        self.assertNotIn("target_id", state)
+        self.assertNotIn("cursor", state)
+        self.assertEqual(ws.review(self.folder, state)[1]["lib/value.py"], "x = 3\n")
+        self.assertEqual(self.prompts, [])
+        self.assertIsNone(self.go())
+        d.set_fallback(self.folder, self.token, None)
+        self.assertNotIn("fallback", load(self.folder / "state.json"))
+
+    def test_no_fallback_on_unknown_or_missing_consent(self):
+        self.model.left["gemini"] = 0
+        with patch.object(d.Fallback, "ask") as ask:
+            with self.assertRaisesRegex(Fault, "target_limit"):
+                self.go()
+            d.set_fallback(
+                self.folder,
+                self.token,
+                dict(url="http://127.0.0.1:11434/v1/chat/completions", model="local"),
+            )
+            self.model.left["gemini"] = None
+            with self.assertRaisesRegex(Fault, "target_limit"):
+                self.go()
+            ask.assert_not_called()
+
+    def test_scope_change_cancels_third_party(self):
+        d.set_fallback(
+            self.folder,
+            self.token,
+            dict(url="http://127.0.0.1:11434/v1/chat/completions", model="local"),
+        )
+        self.bind(dict(self.scope, tests=True, create=["example.py"]))
+        self.assertNotIn("fallback", load(self.folder / "state.json"))
+
+    @unittest.skipUnless(
+        os.name == "nt" and not hasattr(sys, "_relay_test_temp"),
+        "requires a host AppContainer launcher",
+    )
+    def test_real_container_subset(self):
+        write(
+            self.root / "test_value.py",
+            "import unittest, extra\nclass Check(unittest.TestCase):\n    def test_value(self):\n        self.assertEqual(extra.z,3)\n",
+        )
+        self.bind(dict(self.scope, tests=True, create=["extra.py"]))
+        self.edits["extra.py"] = "z=3\n"
+        state = self.go()
+        self.assertEqual(state["status"], "done")
+        digest = sha(ws.review(self.folder, state)[2])
+        with self.assertRaisesRegex(Fault, "workspace_subset"):
+            ws.apply_review(
+                self.folder,
+                self.token,
+                state["workspace_last"],
+                digest,
+                ["lib/value.py"],
+            )
+        self.assertEqual(self.file.read_text(), "x = 1\n")
+        self.assertEqual(
+            ws.apply_review(
+                self.folder, self.token, state["workspace_last"], digest, ["extra.py"]
+            ),
+            1,
+        )
+        remaining = load(self.folder / "state.json")
+        diff = ws.review(self.folder, remaining)[2]
+        self.assertEqual(
+            ws.apply_review(
+                self.folder, self.token, remaining["workspace_last"], sha(diff)
+            ),
+            1,
+        )
+        self.assertEqual(self.file.read_text(), "x = 2\n")
+
     def test_bad_python_fails(self):
         self.edits = {"lib/value.py": "x = ("}
         state = self.go()
@@ -588,6 +841,9 @@ class Boundary(unittest.TestCase):
             self.addCleanup(app.quit)
             app.show(2)
             app.chats.display([("codex", self.ident, "test")])
+            third = app.chats.third_dialog()
+            third.update_idletasks()
+            third.destroy()
             win = app.chats.workspace_dialog()
             win.tests.set(True)
             win.sync_tests()
