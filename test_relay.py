@@ -309,6 +309,25 @@ class Tests(unittest.TestCase):
         ):
             self.assertEqual(engines.Engines().probe("gemini", self.base), [])
 
+    def test_code_friendly_privacy_no_false_positives(self):
+        for ok_file in ("tokenizer.py", "token_bucket.py", "secretary.md"):
+            self.assertEqual(filename(ok_file), ok_file)
+        for bad_file in ("access_token.json", "tokens.txt", "my_secret.py"):
+            with self.assertRaises(Fault):
+                filename(bad_file)
+        for ok_code in (
+            "password = None",
+            'cookie = ""',
+            'api_key = os.getenv("OPENAI_API_KEY")',
+            "secret = os.environ.get('APP_SECRET')",
+            'def connect(token: str = ""):',
+            'api_key = "<YOUR_KEY>"',
+        ):
+            self.assertEqual(check(ok_code), ok_code)
+        for bad_code in ('password = "MyRealPassword99"', "api_key='liveKey987654'"):
+            with self.assertRaises(Fault):
+                check(bad_code)
+
 
 if __name__ == "__main__":
     unittest.main()

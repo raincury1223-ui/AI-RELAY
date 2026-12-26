@@ -11,7 +11,17 @@ import time
 from pathlib import Path
 
 from engines import Engines
-from relay import HOME, Fault, Relay, create, exclusive, health, load, write
+from relay import (
+    HOME,
+    Fault,
+    Relay,
+    create,
+    delete_run,
+    exclusive,
+    health,
+    load,
+    write,
+)
 
 HERE = Path(__file__).resolve().parent
 
@@ -111,20 +121,59 @@ def list_runs():
     return rows
 
 
+def clean_runs(include_paused=False):
+    runs_dir = HOME / "runs"
+    if not runs_dir.exists():
+        return {"deleted": [], "skipped": 0}
+    allowed = ("done", "paused") if include_paused else ("done",)
+    deleted = []
+    skipped = 0
+    for root in sorted(runs_dir.glob("*")):
+        try:
+            state = load(root / "STATE.json")
+            if state.get("status") not in allowed:
+                skipped += 1
+                continue
+            if delete_run(root):
+                deleted.append(root.name)
+        except (Fault, OSError, ValueError):
+            skipped += 1
+    return {"deleted": deleted, "skipped": skipped}
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description="AI Relay background worker & CLI")
     p.add_argument(
         "action",
-        choices=["submit", "run", "resume", "status", "pause", "probe", "list"],
+        choices=[
+            "submit",
+            "run",
+            "resume",
+            "status",
+            "pause",
+            "probe",
+            "list",
+            "delete",
+            "clean",
+        ],
     )
     p.add_argument("target", nargs="?")
     p.add_argument("--resume", action="store_true")
+    p.add_argument("--include-paused", action="store_true")
     p.add_argument("--model", default=None)
     args = p.parse_args()
     if args.action == "probe":
         print(json.dumps(probe_once(args.model), ensure_ascii=False, indent=2))
     elif args.action == "list":
         print(json.dumps(list_runs(), ensure_ascii=False, indent=2))
+    elif args.action == "clean":
+        print(
+            json.dumps(
+                clean_runs(include_paused=args.include_paused),
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
     elif args.action == "submit":
         if not args.target:
             p.error("submit requires a task JSON path")
@@ -139,6 +188,9 @@ if __name__ == "__main__":
         root = HOME / "runs" / args.target
         if args.action == "pause":
             write(root / "pause", "pause")
+        elif args.action == "delete":
+            delete_run(root)
+            print("deleted", root.name)
         elif args.action == "status":
             print(json.dumps(load(root / "STATE.json"), ensure_ascii=False, indent=2))
         elif args.action == "resume":

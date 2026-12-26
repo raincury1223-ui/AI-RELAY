@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import time
 import uuid
@@ -37,7 +38,17 @@ DEFAULT_MAX_BYTES = 64000
 MAX_CONFIGURABLE_BYTES = 512000
 MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 SECRET = re.compile(
-    r'(?i)(?:-----BEGIN [\w ]*PRIVATE KEY|(?:sk-|gh[pousr]_|AIza|AKIA|xox[baprs]-)[\w-]{8,}|bearer\s+\S{6,}|(?:password|passwd|secret|api[_-]?key|access[_-]?token|cookie|authorization)["\x27]?\s*[:=]\s*\S+|://[^/:\s]+:[^/@\s]+@|[A-Z]:[\\/]+Users[\\/]+[^\\/]+[\\/]|/(?:Users|home)/[^/\s]+/)'
+    r"(?i)(?:-----BEGIN [\w ]*PRIVATE KEY"
+    r"|(?:sk-|gh[pousr]_|AIza|AKIA|xox[baprs]-)[\w-]{8,}"
+    r"|bearer\s+(?!<)[^\s\"']{6,}"
+    r'|(?:password|passwd|secret|api[_-]?key|access[_-]?token|cookie|authorization)["\x27]?\s*[:=]\s*'
+    r'(?!["\x27]{2}|(?:None|null|nil|undefined|True|False|true|false|str|int|bytes|Optional\b)(?:[\s,;)\]}]|$)'
+    r'|(?:os\.(?:getenv|environ)|process\.env|env\.|input\(|getpass|config\b|settings\b|args\b|kwargs\b|self\.)'
+    r'|["\x27]?(?:<[^>\s]+>|\*{3,}|YOUR_[A-Z0-9_]+|changeme|placeholder|example|dummy|todo|redacted)["\x27]?(?:[\s,;)\]}]|$))'
+    r'["\x27]?[^\s"\x27,;)\]}]{4,}'
+    r"|://[^/:\s]+:[^/@\s]+@"
+    r"|[A-Z]:[\\/]+Users[\\/]+[^\\/]+[\\/]"
+    r"|/(?:Users|home)/[^/\s]+/)"
 )
 
 
@@ -58,7 +69,10 @@ def filename(name):
             re.I,
         )
         or re.search(
-            r"(?i)(^con\.|^prn\.|^aux\.|^nul\.|^(?:lpt|com)\d\.|credentials|\.env\b|private.key|id_rsa|secret|password|token|^agents\.md$|^gemini\.md$)",
+            r"(?i)(^con\.|^prn\.|^aux\.|^nul\.|^(?:lpt|com)\d\.|\.env\b|^agents\.md$|^gemini\.md$"
+            r"|(?:^|[._ -])(?:credentials|secret|secrets|password|passwd|apikey|api[_-]?key|private[._ -]?key|id_rsa)(?:$|[._ -])"
+            r"|(?:^|[._ -])tokens?(?:$|\.)"
+            r"|(?:^|[._ -])(?:auth|access|refresh|bearer|session|oauth|api)[._ -]?tokens?(?:$|[._ -]))",
             name,
         )
     ):
@@ -334,6 +348,40 @@ def health(windows, now):
     return low, reset
 
 
+def parse_step_line(line, default_file):
+    """Parse an optional `[target_file.ext] instruction` prefix in GUI step lines."""
+    text = line.strip()
+    m = re.match(r"^\[([^\[\]]+)\]\s+(.+)$", text)
+    if m:
+        return dict(file=m.group(1).strip(), instruction=m.group(2).strip())
+    return dict(file=default_file.strip(), instruction=text)
+
+
+def delete_run(root):
+    """Delete a completed or paused run directory if and only if no worker owns it."""
+    root = Path(root)
+    if not re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{6}", root.name):
+        raise Fault("id")
+    if not root.exists():
+        return False
+    if _is_link(root) or not root.is_dir():
+        raise Fault("link")
+    with contextlib.ExitStack() as stack:
+        if (root / "service").is_dir():
+            stack.enter_context(exclusive(root / "service"))
+        stack.enter_context(exclusive(root))
+        state_file = root / "STATE.json"
+        if state_file.is_file():
+            try:
+                status = load(state_file).get("status")
+            except (ValueError, AttributeError):
+                status = "paused"
+            if status not in ("done", "paused"):
+                raise Fault("active")
+    shutil.rmtree(root)
+    return True
+
+
 def read_snapshot(root, record):
     """Load an accepted step for restoration or a local, read-only preview."""
     if not re.fullmatch(r"[0-9a-f]{32}", record["id"]):
@@ -540,16 +588,19 @@ class Relay:
                 try:
                     alt, until = self.available(other, samples)
                 except Fault as e:
-                    if left == 0 or e.kind not in (
+                    if e.kind not in (
                         "probe_failed",
+                        "probe_exit",
                         "unknown",
                         "transient",
                         "missing_gemini",
                         "missing_codex",
                     ):
                         raise
+                    if left == 0 and e.kind in ("missing_gemini", "missing_codex"):
+                        raise
                     alt, until = None, 0
-                if left == 0 and alt is None and t["first"] == "auto":
+                if left == 0 and alt is None and s["engine"] == "auto":
                     raise Fault("unknown_quota")
                 if alt == 0:
                     cd[other] = until or now + min(3600, 60 * 2 ** min(s["waits"], 5))

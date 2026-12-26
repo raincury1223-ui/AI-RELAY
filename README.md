@@ -46,9 +46,9 @@ python -B panel.py
 
 ### 托管任务
 
-1. 打开 **新建任务**，点击 **填入示例**、自行填写步骤，或点击 **导入 JSON 任务** 直接加载多文件复杂任务（如 [`examples/kinetics_pipeline.json`](examples/kinetics_pipeline.json)）。输入文件可选，支持 UTF-8 文本和代码。
+1. 打开 **新建任务**，点击 **填入示例**、自行填写步骤（某行可用 `[文件名]` 前缀单独指定该步输出文件，例如 `[test_kit.py] 编写单测`），点击 **导出 JSON** 保存模板，或点击 **导入 JSON 任务** 直接加载多文件复杂任务（如 [`examples/kinetics_pipeline.json`](examples/kinetics_pipeline.json)）。输入文件可选，支持 UTF-8 文本和代码。
 2. 在 **最终必须包含** 中填写要核对的词语，多项用 `|` 分隔。确认允许两端处理这些文本后，点击 **开始托管**。
-3. 在 **任务与结果** 中按目标、编号或状态查找任务。点击 **预览快照** 可切换查看和复制任一已验收步骤，即使任务已暂停也能使用。点击 **查看结果** 打开产物目录，审阅后自行合入原项目。
+3. 在 **任务与结果** 中按目标、编号或状态查找任务。点击 **预览快照** 可切换查看和复制任一已验收步骤，即使任务已暂停也能使用；点击 **删除记录** 可安全清理已完成或已暂停的本地历史任务。点击 **查看结果** 打开产物目录，审阅后自行合入原项目。
 
 #### 接力策略
 
@@ -132,7 +132,7 @@ python -B setup_desktop.py --uninstall
 }
 ```
 
-运行 `python -B worker.py submit task.json`，在返回的目录中查看 `STATE.json` 和 `result/number.txt`（预期结果为 `30`）。此外还支持 `python -B worker.py probe`（单次查双端额度）、`python -B worker.py list`（列出历史任务）、`python -B worker.py pause <id>` 与 `python -B worker.py resume <id>`，或直接提交 6 步长任务示例 `python -B worker.py submit examples/kinetics_pipeline.json`。
+运行 `python -B worker.py submit task.json`，在返回的目录中查看 `STATE.json` 和 `result/number.txt`（预期结果为 `30`）。此外还支持 `python -B worker.py probe`（单次查双端额度）、`python -B worker.py list`（列出历史任务）、`python -B worker.py pause <id>`、`python -B worker.py resume <id>`、`python -B worker.py delete <id>`、`python -B worker.py clean`（批量清理已完成记录），或直接提交 6 步长任务示例 `python -B worker.py submit examples/kinetics_pipeline.json`。
 
 </details>
 

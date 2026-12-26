@@ -17,10 +17,12 @@ from relay import (
     Engines,
     Fault,
     create,
+    delete_run,
     encode,
     exclusive,
     health,
     load,
+    parse_step_line,
     read_input,
     read_snapshot,
     validate,
@@ -102,6 +104,9 @@ WHY = dict(
     handoff_limit="已达到换手上限",
     steps="需提供 1 至 32 步",
     goal="请填写任务目标",
+    busy="任务正在后台运行，请先暂停",
+    active="仅可删除已完成或已暂停的任务",
+    id="无效的任务编号",
 )
 
 
@@ -183,6 +188,7 @@ class Panel:
         tools = heading(
             new, "新建任务", "将目标拆成步骤，按顺序执行并保存每一步通过验收的版本。"
         )
+        right(button(tools, "导出 JSON", self.export_json))
         right(button(tools, "导入 JSON 任务", self.import_json))
         right(button(tools, "填入示例", self.example), 0)
         bottom = tk.Frame(new, bg=BG)
@@ -250,7 +256,7 @@ class Panel:
         self.required.grid(row=1, column=1, sticky="ew", ipady=7)
         line = row(main, (16, 8))
         left(label(line, "执行步骤", 16, INK, True))
-        left(label(line, "每行一步，依次更新同一文件", 13, MUTED))
+        left(label(line, "每行一步；可用 [文件名] 前缀指定单步文件", 13, MUTED))
         self.count = right(label(line, "0 / 32 步", 13, BLUE, True), 0)
         self.steps = tk.Text(
             main,
@@ -314,6 +320,7 @@ class Panel:
         for name, text in [
             ("pause", "暂停派单"),
             ("resume", "继续 / 恢复"),
+            ("delete", "删除记录"),
             ("result", "查看结果"),
             ("folder", "任务目录"),
             ("preview", "预览快照"),
@@ -322,7 +329,7 @@ class Panel:
                 actions, text, lambda key=name: self.action(key), name == "result"
             )
             self.actions[name] = b
-            (left if name in ("pause", "resume") else right)(
+            (left if name in ("pause", "resume", "delete") else right)(
                 b, 0 if name == "preview" else 8
             )
         self.log = reader(detail)
@@ -379,15 +386,18 @@ class Panel:
         return int(self.budget.get().split()[0]) * 1000
 
     def task(self):
+        default_file = self.filename.get().strip()
         steps = [
-            dict(file=self.filename.get().strip(), instruction=s.strip())
+            parse_step_line(s, default_file)
             for s in self.steps.get("1.0", "end").splitlines()
             if s.strip()
         ]
         if steps:
-            steps[-1]["contains"] = [
+            required = [
                 s.strip() for s in self.required.get().split("|") if s.strip()
             ]
+            if required:
+                steps[-1]["contains"] = required
         return dict(
             first=("auto", "codex", "gemini")[self.first.current()],
             threshold=int(self.threshold.get().rstrip("%")) / 100,
@@ -399,6 +409,27 @@ class Panel:
             inputs=self.files,
             steps=steps,
         )
+
+    def export_json(self):
+        try:
+            spec = self.task()
+            validate(spec)
+        except Exception as ex:
+            self.warn(ex)
+            return
+        path = filedialog.asksaveasfilename(
+            title="导出任务 JSON 模板",
+            defaultextension=".json",
+            initialfile="task.json",
+            filetypes=[("JSON", "*.json")],
+        )
+        if not path:
+            return
+        try:
+            write(Path(path), encode(spec))
+            messagebox.showinfo("AI Relay", f"已导出任务配置：\n{Path(path).name}")
+        except Exception as ex:
+            self.warn(ex)
 
     def preview(self, root, state):
         accepted = state["accepted"]
@@ -465,6 +496,16 @@ class Panel:
                             "AI Relay", "后台任务仍在运行或等待额度恢复，无需重复启动。"
                         )
                 launch(root, True)
+            if mode == "delete":
+                if not messagebox.askyesno(
+                    "删除任务记录",
+                    f"确认删除本地任务记录与快照？\n\n{self.tasks.get(root.name, {}).get('goal', root.name)[:80]}\n{root.name}",
+                ):
+                    return
+                delete_run(root)
+                self.tasks.pop(root.name, None)
+                self.update_tasks()
+                return
             if mode == "folder":
                 open_folder(root)
             if mode == "result":
@@ -644,6 +685,7 @@ class Panel:
                 "result": status == "done",
                 "pause": status not in ("done", "paused") and not pending,
                 "resume": status != "done",
+                "delete": status in ("done", "paused") and not pending,
                 "folder": True,
                 "preview": bool(s.get("accepted")),
             }[key]

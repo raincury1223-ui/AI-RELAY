@@ -170,8 +170,10 @@ def codex_snapshot(ident, profile=hc.DEFAULT):
     return latest["id"], failed, messages
 
 
-def gemini_snapshot(ident, folder, profile=hc.DEFAULT):
-    window = {hc.DEFAULT: 1, "long": 4, "extended": 8}[profile] * 1024 * 1024
+def gemini_snapshot(ident, folder, profile=hc.DEFAULT, window_mb=None):
+    window = (
+        window_mb or {hc.DEFAULT: 1, "long": 4, "extended": 8}[profile]
+    ) * 1024 * 1024
     p = transcript(ident)
     with p.open("rb") as f:
         f.seek(max(0, p.stat().st_size - window))
@@ -219,7 +221,7 @@ def gemini_snapshot(ident, folder, profile=hc.DEFAULT):
     signal = folder / "stop.json"
     if signal.exists():
         stop = load(signal)
-        if stop["turn"] == last and stop["at"] >= p.stat().st_mtime - 5:
+        if stop["turn"] == last and stop["at"] >= p.stat().st_mtime - 60:
             failed = stop["quota"]
     return last, failed, messages
 
@@ -233,14 +235,19 @@ def snapshot(source, ident, folder, profile=hc.DEFAULT):
 
 
 def recent(source, ident, folder, profile):
-    # Retry with the larger local window only when tool activity pushed the
-    # latest user message outside the normal tail of a Gemini log.
+    # Retry with a larger local window when tool activity pushed the latest user
+    # message outside the 1 MB tail (either for long/extended profiles or when a
+    # fresh Stop hook signal is present on disk).
     try:
         return snapshot(source, ident, folder)
     except Fault as exc:
-        if source != "gemini" or profile == hc.DEFAULT or exc.kind != "empty":
+        if source != "gemini" or exc.kind != "empty":
             raise
-        return snapshot(source, ident, folder, profile)
+        has_stop = (folder / "stop.json").is_file()
+        if profile == hc.DEFAULT and not has_stop:
+            raise
+        fallback_mb = 8 if profile == "extended" else 4
+        return gemini_snapshot(ident, folder, profile, window_mb=fallback_mb)
 
 
 def record_stop(event):
@@ -255,7 +262,12 @@ def record_stop(event):
     if not (folder / "enabled").exists():
         return
     profile = load(folder / "state.json").get("profile", hc.DEFAULT)
-    turn, _, messages = gemini_snapshot(ident, folder, profile)
+    try:
+        turn, _, messages = gemini_snapshot(ident, folder, profile)
+    except Fault as exc:
+        if exc.kind != "empty":
+            raise
+        turn, _, messages = gemini_snapshot(ident, folder, profile, window_mb=8)
     users = [v for role, v in messages if role == "user"]
     if not users or users[-1].strip() != str(event.get("lastUserInput", "")).strip():
         return

@@ -140,6 +140,38 @@ class Routing(unittest.TestCase):
         with self.assertRaisesRegex(Fault, "snapshot"):
             relay.read_snapshot(self.root, dict(record, id="../outside"))
 
+    def test_auto_mid_run_quota_falls_over_to_unknown_backup(self):
+        self.fake.amounts = {"codex": 0.8, "gemini": 0.5}
+
+        def step1_then_exhaust():
+            self.fake.amounts = {"codex": 0, "gemini": None}
+
+        self.fake.outcomes = [step1_then_exhaust]
+        s = self.run_task()
+        self.assertEqual(s["status"], "done")
+        self.assertEqual(self.fake.calls, [("codex", 13), ("gemini", 39)])
+        self.assertEqual(s["switches"], 1)
+
+    def test_parse_step_line_and_safe_delete_run(self):
+        self.assertEqual(
+            relay.parse_step_line("[test_kit.py] write tests", "result.md"),
+            {"file": "test_kit.py", "instruction": "write tests"},
+        )
+        self.assertEqual(
+            relay.parse_step_line("plain step", "result.md"),
+            {"file": "result.md", "instruction": "plain step"},
+        )
+        # Active / ready task cannot be deleted
+        with self.assertRaisesRegex(Fault, "active"):
+            relay.delete_run(self.root)
+        # Completed task can be deleted unless locked
+        self.run_task()
+        with exclusive(self.root):
+            with self.assertRaisesRegex(Fault, "busy"):
+                relay.delete_run(self.root)
+        self.assertTrue(relay.delete_run(self.root))
+        self.assertFalse(self.root.exists())
+
 
 @unittest.skipUnless(tk, "Tk unavailable")
 class Monitor(unittest.TestCase):

@@ -46,9 +46,9 @@ The sidebar queries each provider separately and shows the lowest remaining frac
 
 ### Managed tasks
 
-1. Open **New task (新建任务)** and click **Load example (填入示例)**, enter steps manually, or click **Import JSON task (导入 JSON 任务)** to load a multi-file pipeline such as [`examples/kinetics_pipeline.json`](examples/kinetics_pipeline.json). You can attach UTF-8 text or code files.
+1. Open **New task (新建任务)** and click **Load example (填入示例)**, enter steps manually (optionally prefixing a line with `[filename.ext]` to target a different file for that step), click **Export JSON (导出 JSON)** to save a template, or click **Import JSON task (导入 JSON 任务)** to load a multi-file pipeline such as [`examples/kinetics_pipeline.json`](examples/kinetics_pipeline.json). You can attach UTF-8 text or code files.
 2. Under **Required in final output (最终必须包含)**, enter terms to check, separated by `|`. Confirm that both providers may process the selected text and click **Start (开始托管)**.
-3. Under **Tasks and results (任务与结果)**, filter by goal, ID or status. **Preview snapshots (预览快照)** lets you read and copy any verified step, even while paused. Click **View results (查看结果)** to open the output folder. Review the files before merging them into your project.
+3. Under **Tasks and results (任务与结果)**, filter by goal, ID or status. **Preview snapshots (预览快照)** lets you read and copy any verified step, even while paused, and **Delete record (删除记录)** safely removes completed or paused local runs. Click **View results (查看结果)** to open the output folder. Review the files before merging them into your project.
 
 #### Routing settings
 
@@ -132,7 +132,7 @@ Save this JSON as `task.json`. Submission authorizes both providers to process t
 }
 ```
 
-Run `python -B worker.py submit task.json` and check `STATE.json` and `result/number.txt` in the returned directory (expected result: `30`). Additional CLI subcommands include `python -B worker.py probe`, `python -B worker.py list`, `python -B worker.py pause <id>`, `python -B worker.py resume <id>`, and the 6-step example `python -B worker.py submit examples/kinetics_pipeline.json`.
+Run `python -B worker.py submit task.json` and check `STATE.json` and `result/number.txt` in the returned directory (expected result: `30`). Additional CLI subcommands include `python -B worker.py probe`, `python -B worker.py list`, `python -B worker.py pause <id>`, `python -B worker.py resume <id>`, `python -B worker.py delete <id>`, `python -B worker.py clean`, and the 6-step example `python -B worker.py submit examples/kinetics_pipeline.json`.
 
 </details>
 

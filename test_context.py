@@ -129,6 +129,42 @@ class Context(unittest.TestCase):
             ("1", True, [("user", "earlier")]),
         )
 
+    def test_stop_hook_recovers_past_1mb_and_tolerates_slow_flush(self):
+        import os
+
+        p = d.transcript(self.ident)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        folder = d.path_for("gemini", self.ident)
+        folder.mkdir(parents=True, exist_ok=True)
+        write(folder / "enabled", "tok")
+        write(folder / "state.json", encode({"profile": "standard"}))
+        rows = [
+            dict(
+                type="USER_INPUT",
+                source="USER_EXPLICIT",
+                content="derive formula",
+                step_index=7,
+            ),
+            dict(type="TOOL", content="y" * 1200000),
+        ]
+        write(p, "\n".join(json.dumps(r) for r in rows))
+        d.record_stop(
+            dict(
+                hookEventName="Stop",
+                conversationId=self.ident,
+                terminationReason="ERROR",
+                error="5-hour usage limit exceeded",
+                lastUserInput="derive formula",
+            )
+        )
+        # Simulate host flushing trailing metadata 25s after stop.json was written
+        stop_at = load(folder / "stop.json")["at"]
+        os.utime(p, (stop_at + 25, stop_at + 25))
+        self.assertEqual(
+            d.recent("gemini", self.ident, folder, "standard"),
+            ("7", True, [("user", "derive formula")]),
+        )
+
     def test_config_preserves_legacy_and_rejects_stale_authorization(self):
         with patch.object(d, "snapshot", return_value=("first", False, history(1))):
             d.enable("codex", self.ident)
