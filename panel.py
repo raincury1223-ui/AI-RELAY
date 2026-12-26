@@ -9,19 +9,54 @@ import threading
 import time
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox
 
 from chat_panel import Chats
-from relay import HOME, Engines, Fault, create, health, load, read_input, write
+from relay import (
+    HOME,
+    Engines,
+    Fault,
+    create,
+    encode,
+    exclusive,
+    health,
+    load,
+    read_input,
+    read_snapshot,
+    validate,
+    write,
+)
+from sidebar import Sidebar
 from tray import Tray
+from ui import (
+    BG,
+    BLUE,
+    INK,
+    LINE,
+    MUTED,
+    WHITE,
+    Surface,
+    button,
+    card,
+    check,
+    combo,
+    entry,
+    font,
+    heading,
+    label,
+    left,
+    reader,
+    replace_text,
+    right,
+    row,
+    style,
+    table,
+)
 from worker import launch
 
-DARK = "#153244"
-TEAL = "#006f65"
-TEXT = "#163746"
-MUTE = "#506778"
-BG = "#eff4f5"
 LABELS = dict(
+    selected="选定首发",
+    repairing="自动修正",
     ready="已排队",
     checking="检查额度",
     running="执行中",
@@ -34,6 +69,17 @@ LABELS = dict(
     done="已完成",
 )
 WHY = dict(
+    most_available="按剩余额度选择",
+    low="触及额度预警线",
+    quota="订阅额度耗尽",
+    unknown_quota="无法确认可用额度，请刷新后再继续",
+    transient="服务暂时不可用",
+    wait_limit="已达到等待上限",
+    limits="预警线或换手次数超出范围",
+    task="请检查任务配置",
+    test="请检查验收条件",
+    probe_failed="额度查询失败",
+    probe_exit="查询意外退出",
     auth="需登录对应 CLI",
     sensitive="疑似含敏感信息",
     format="模型返回格式不符",
@@ -72,217 +118,218 @@ def reason(kind):
     return WHY.get(kind, kind)
 
 
-def label(host, s, font=10, fg=TEXT, bg=None, **kw):
-    a = tk.Label(
-        host,
-        text=s,
-        background=bg or host.cget("bg"),
-        foreground=fg,
-        font=("Microsoft YaHei UI", font),
-        **kw,
-    )
-    return a
-
-
-def button(host, s, fn, primary=False):
-    return tk.Button(
-        host,
-        text=s,
-        command=fn,
-        font=("Microsoft YaHei UI", 10),
-        bg=TEAL if primary else "#e2ecef",
-        fg="white" if primary else TEXT,
-        activebackground="#c3e1df",
-        relief="flat",
-        bd=0,
-        cursor="hand2",
-        padx=12,
-        pady=6,
-    )
-
-
-def entry(host):
-    return tk.Entry(
-        host, relief="solid", bd=1, font=("Microsoft YaHei UI", 11), fg=TEXT
-    )
-
-
-def line(parent, bg="white"):
-    f = tk.Frame(parent, bg=bg)
-    f.pack(fill="x", pady=4)
-    return f
-
-
-def left(w):
-    w.pack(side="left", padx=(0, 7))
-
-
-def right(w):
-    w.pack(side="right", padx=(7, 0))
+def engine_name(name):
+    return "自动" if name == "auto" else name.title()
 
 
 class Panel:
-    def __init__(self, r):
+    def __init__(self, r, offline=False):
         self.r = r
+        self.offline = offline
         self.files = {}
         self.tasks = {}
-        self.q = queue.Queue()
-        self.refreshing = False
+        self.states = {}
         self.signature = None
+        self.q = queue.Queue()
+        self.refreshing = set()
+        self.next_refresh = 0
+        self.page = 0
+        self.settings = HOME / "panel.json"
+        try:
+            enabled = load(self.settings).get("auto_refresh", True) is True
+        except (OSError, ValueError, AttributeError):
+            enabled = True
+        self.auto = tk.BooleanVar(value=enabled)
         r.title("AI Relay  ·  双向任务接力")
         ico = Path(__file__).with_name("relay.ico")
         if os.name == "nt" and ico.is_file():
             r.iconbitmap(str(ico))
         r.configure(bg=BG)
-        w = min(970, r.winfo_screenwidth() - 60)
-        h = min(760, r.winfo_screenheight() - 90)
-        r.geometry(f"{w}x{h}")
-        r.minsize(690, 500)
-        bar = tk.Frame(r, bg=DARK, padx=22, pady=13)
-        bar.pack(fill="x")
-        left(label(bar, "AI Relay", 17, "white"))
-        left(label(bar, "  /   双向任务接力", 11, "#b1d9d7"))
-        right(button(bar, "刷新额度", self.refresh))
-        self.usage = label(bar, "Codex   —     ·     Gemini   —", 10, "#bcf2e8")
-        right(self.usage)
-        style = ttk.Style(r)
-        style.theme_use("clam")
-        style.configure(
-            "TNotebook.Tab", font=("Microsoft YaHei UI", 10), padding=(16, 6)
+        r.geometry(
+            f"{min(1090, r.winfo_screenwidth() - 42)}x{min(770, r.winfo_screenheight() - 84)}"
         )
-        style.configure("Treeview", rowheight=32, font=("Microsoft YaHei UI", 10))
-        style.configure("Treeview.Heading", font=("Microsoft YaHei UI", 10))
-        self.note = ttk.Notebook(r)
-        self.note.pack(fill="both", expand=True, padx=18, pady=12)
-        new = tk.Frame(self.note, bg="white", padx=18, pady=10)
-        self.manage = tk.Frame(self.note, bg="white", padx=18, pady=10)
-        self.note.add(new, text="新建任务")
-        self.note.add(self.manage, text="任务与结果")
-        self.chats = Chats(self)
-        a = line(new)
-        left(label(a, "任务目标", 11))
-        self.goal = entry(a)
-        self.goal.pack(fill="x", expand=True, ipady=5)
-        b = line(new)
-        left(label(b, "首选执行端"))
-        self.first = ttk.Combobox(
-            b,
-            values=["Codex", "Gemini"],
-            state="readonly",
-            width=10,
-            font=("Segoe UI", 11),
-        )
-        self.first.current(0)
-        left(self.first)
-        left(label(b, "   输出文件"))
-        self.filename = entry(b)
-        self.filename.insert(0, "result.md")
-        self.filename.pack(fill="x", expand=True, ipady=4)
-        c = line(new)
-        left(button(c, "选取输入文件", self.pick))
-        left(button(c, "清空", self.clear))
-        self.chosen = label(c, "可选  ·  UTF-8 文本或代码，仅读取所选文件", 10, MUTE)
-        left(self.chosen)
-        label(
-            new,
-            "执行步骤   /   每行一步，后一步基于上一步的完整输出修改同一文件",
-            10,
-            MUTE,
-        ).pack(anchor="w", pady=(8, 3))
-        self.steps = tk.Text(
-            new,
-            height=5,
-            wrap="word",
-            font=("Microsoft YaHei UI", 11),
-            fg=TEXT,
-            padx=10,
-            pady=8,
-            undo=True,
-            relief="solid",
-            bd=1,
-        )
-        self.steps.pack(fill="both", expand=True)
-        d = line(new)
-        left(label(d, "最终必须包含"))
-        self.required = entry(d)
-        self.required.pack(fill="x", expand=True, ipady=4)
-        label(
-            new,
-            "可留空，多项以 | 分隔。每步检查非空内容，另对 .py 和 .json 做语法检查。",
-            9,
-            MUTE,
-        ).pack(anchor="w")
-        self.consent = tk.BooleanVar(value=False)
-        tk.Checkbutton(
-            new,
-            text="同意本任务的目标、所选文本和阶段结果可发送给 Codex 与 Gemini。",
-            variable=self.consent,
-            font=("Microsoft YaHei UI", 10),
-            bg="white",
-            fg=TEXT,
-            activebackground="white",
-        ).pack(anchor="w", pady=6)
-        e = line(new)
-        right(button(e, "开始托管", self.submit, True))
-        right(button(e, "导入 JSON 任务", self.import_json))
-        right(button(e, "填入示例", self.example))
-        left(label(e, "剩余 10% 时预警  ·  最多换手 4 次  ·  保留原文件", 9, MUTE))
-        m = self.manage
-        self.tree = ttk.Treeview(
-            m,
-            columns=("goal", "engine", "step", "count", "status"),
-            show="headings",
-            selectmode="browse",
-            height=6,
-        )
-        for k, s, width in [
-            ("goal", "任务", 300),
-            ("engine", "当前端", 90),
-            ("step", "已验收", 75),
-            ("count", "换手", 60),
-            ("status", "状态", 115),
-        ]:
-            self.tree.column(
-                k,
-                width=width,
-                anchor="w" if k == "goal" else "center",
-                stretch=k == "goal",
-            )
-            self.tree.heading(k, text=s)
-        sc = ttk.Scrollbar(m, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=sc.set)
-        self.tree.pack(fill="both", expand=True)
-        self.info = label(m, "选择任务查看记录", 10, MUTE, anchor="w")
-        self.info.pack(fill="x", pady=5)
-        self.log = tk.Text(
-            m,
-            height=5,
-            wrap="word",
-            font=("Microsoft YaHei UI", 10),
-            bg=BG,
-            fg=TEXT,
-            relief="flat",
-            padx=8,
-            pady=5,
-            state="disabled",
-        )
-        self.log.pack(fill="both", expand=True)
-        act = line(m)
-        left(button(act, "暂停派单", lambda: self.action("pause")))
-        left(button(act, "继续 / 恢复", lambda: self.action("resume")))
-        right(button(act, "查看结果", lambda: self.action("result"), True))
-        right(button(act, "任务目录", lambda: self.action("folder")))
-        foot = tk.Frame(r, bg=BG, padx=18)
-        foot.pack(fill="x", pady=(0, 12))
-        left(label(foot, "关闭面板后，已提交的任务仍在后台运行。", 9, MUTE))
+        r.minsize(890, 630)
+        style(r)
+        self.side = Sidebar(self)
+        space = tk.Frame(r, bg=BG)
+        space.pack(fill="both", expand=True, padx=24, pady=(22, 14))
         self.tray = Tray(r)
-        right(button(foot, "退出面板", self.quit))
+        footer = tk.Frame(space, bg=BG)
+        footer.pack(side="bottom", fill="x", pady=(12, 0))
+        left(label(footer, "关闭面板后，后台任务和已开启的监听会继续运行。", 13, MUTED))
         if self.tray.active:
-            right(button(foot, "收起到托盘", r.withdraw))
+            right(button(footer, "收起到托盘", r.withdraw), 0)
+        else:
+            right(button(footer, "退出面板", self.quit), 0)
+        self.pages = [tk.Frame(space, bg=BG) for _ in range(3)]
+        self.build_form(self.pages[0])
+        self.build_history(self.pages[1])
+        self.chats = Chats(self, self.pages[2])
+        self.show(0)
         r.protocol("WM_DELETE_WINDOW", self.quit)
         self.tick()
 
+    def show(self, index):
+        self.pages[self.page].pack_forget()
+        self.page = index
+        self.pages[index].pack(fill="both", expand=True)
+        self.side.select(index)
+        if index == 1:
+            self.update_tasks()
+        elif index == 2 and not self.offline:
+            self.chats.refresh()
+
+    def build_form(self, new):
+        tools = heading(
+            new, "新建任务", "将目标拆成步骤，按顺序执行并保存每一步通过验收的版本。"
+        )
+        right(button(tools, "导入 JSON 任务", self.import_json))
+        right(button(tools, "填入示例", self.example), 0)
+        bottom = tk.Frame(new, bg=BG)
+        bottom.pack(side="bottom", fill="x", pady=(14, 0))
+        self.consent = tk.BooleanVar(value=False)
+        right(button(bottom, "  开始托管  →  ", self.submit, True), 0)
+        left(
+            check(
+                bottom,
+                "同意将任务内容、所选文本和阶段结果交给 Codex 与 Gemini 处理",
+                self.consent,
+            ),
+            0,
+        )
+        shell = Surface(new, pad=(20, 14))
+        shell.pack(side="bottom", fill="x", pady=(14, 0))
+        options = shell.body
+        line = row(options, (0, 11))
+        left(label(line, "接力策略", 16, INK, True))
+        self.repair = tk.BooleanVar(value=False)
+        right(
+            check(line, "格式或验收失败时，每步自动重试一次（消耗额度）", self.repair),
+            0,
+        )
+        line = row(options)
+        left(label(line, "首发模型", 14, MUTED))
+        self.first = left(combo(line, ["自动 · 余量优先", "Codex", "Gemini"], 17), 20)
+        left(label(line, "预警线", 14, MUTED))
+        self.threshold = left(
+            combo(line, ["0%", "5%", "10%", "15%", "20%", "25%", "30%", "40%"], 6, 2),
+            20,
+        )
+        left(label(line, "最多换手", 14, MUTED))
+        self.limit = left(combo(line, [f"{n} 次" for n in range(17)], 6, 4), 0)
+
+        main = card(new, expand=True)
+        line = row(main, (0, 8))
+        left(label(line, "任务目标", 16, INK, True))
+        self.chosen = label(line, "可选  ·  UTF-8 文本或代码", 13, MUTED)
+        right(button(line, "＋  添加文件", self.pick), 8)
+        self.clear_btn = right(button(line, "清空", self.clear), 6)
+        self.clear_btn.config(state="disabled")
+        right(self.chosen)
+        self.goal = entry(main)
+        self.goal.pack(fill="x", ipady=8)
+        tail = tk.Frame(main, bg=WHITE)
+        tail.pack(side="bottom", fill="x", pady=(14, 0))
+        for i in range(2):
+            tail.grid_columnconfigure(i, weight=1, uniform="cols")
+        label(tail, "输出文件", 14, INK, True).grid(
+            row=0, column=0, sticky="w", pady=(0, 7)
+        )
+        label(tail, "最终必须包含   ·   可选，用 | 分隔", 14, MUTED).grid(
+            row=0, column=1, sticky="w", pady=(0, 7)
+        )
+        self.filename = entry(tail)
+        self.filename.insert(0, "result.md")
+        self.filename.grid(row=1, column=0, sticky="ew", padx=(0, 18), ipady=7)
+        self.required = entry(tail)
+        self.required.grid(row=1, column=1, sticky="ew", ipady=7)
+        line = row(main, (16, 8))
+        left(label(line, "执行步骤", 16, INK, True))
+        left(label(line, "每行一步，依次更新同一文件", 13, MUTED))
+        self.count = right(label(line, "0 / 32 步", 13, BLUE, True), 0)
+        self.steps = tk.Text(
+            main,
+            height=2,
+            width=12,
+            wrap="word",
+            font=font(15),
+            fg=INK,
+            bg="#fbfcff",
+            padx=10,
+            pady=7,
+            undo=True,
+            relief="flat",
+            bd=0,
+            spacing3=5,
+            highlightthickness=1,
+            highlightbackground=LINE,
+            highlightcolor=BLUE,
+        )
+        self.steps.pack(fill="both", expand=True)
+        self.steps.bind("<<Modified>>", self.count_steps)
+
+    def count_steps(self, event=None):
+        if self.steps.edit_modified():
+            n = sum(bool(s.strip()) for s in self.steps.get("1.0", "end").splitlines())
+            self.count.config(text=f"{n} / 32 步", fg=BLUE if n <= 32 else "#a44a21")
+            self.steps.edit_modified(False)
+
+    def build_history(self, page):
+        tools = heading(
+            page, "任务与结果", "查看每一步的执行记录，或从上次验收通过的位置继续。"
+        )
+        self.summary = right(label(tools, "", 14, BLUE, True), 0)
+        main = card(page, expand=True)
+        bar = row(main)
+        left(label(bar, "查找任务", 14, INK, True))
+        self.query = tk.StringVar()
+        self.filter = right(
+            combo(bar, ["全部状态", "进行中", "已暂停", "已完成"], 10), 10
+        )
+        entry(bar, textvariable=self.query).pack(fill="x", expand=True, ipady=6)
+        self.tree = table(
+            main,
+            [
+                ("goal", "  任务目标", 0),
+                ("engine", "执行端", 90),
+                ("step", "已验收", 76),
+                ("count", "换手", 64),
+                ("status", "状态", 94),
+            ],
+        )
+        self.query.trace_add("write", lambda *_: self.render_tasks())
+        self.filter.bind("<<ComboboxSelected>>", lambda e: self.render_tasks())
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self.detail())
+        detail = card(page, expand=True, pady=(14, 0))
+        self.info = label(detail, "选择任务查看记录", 14, INK, True, anchor="w")
+        self.info.pack(fill="x")
+        actions = tk.Frame(detail, bg=WHITE)
+        actions.pack(side="bottom", fill="x", pady=(12, 0))
+        self.actions = {}
+        for name, text in [
+            ("pause", "暂停派单"),
+            ("resume", "继续 / 恢复"),
+            ("result", "查看结果"),
+            ("folder", "任务目录"),
+            ("preview", "预览快照"),
+        ]:
+            b = button(
+                actions, text, lambda key=name: self.action(key), name == "result"
+            )
+            self.actions[name] = b
+            (left if name in ("pause", "resume") else right)(
+                b, 0 if name == "preview" else 8
+            )
+        self.log = reader(detail)
+        self.log.config(tabs=(105, 205, 320), spacing3=1)
+        self.log.tag_configure("handoff", foreground=BLUE, font=font(14, True))
+        self.log.tag_configure("done", foreground="#087c6a", font=font(14, True))
+        self.detail()
+
     def example(self):
+        self.clear()
+        self.filename.delete(0, "end")
+        self.filename.insert(0, "result.md")
         self.goal.delete(0, "end")
         self.goal.insert(0, "为一次课堂展示准备一份中文说明")
         self.steps.delete("1.0", "end")
@@ -295,7 +342,9 @@ class Panel:
 
     def clear(self):
         self.files = {}
-        self.chosen.config(text="未选择输入文件")
+        self.chosen.config(text="可选  ·  UTF-8 文本或代码")
+        self.consent.set(False)
+        self.clear_btn.config(state="disabled")
 
     def pick(self):
         paths = filedialog.askopenfilenames(title="仅选择允许交给双方的 UTF-8 文本")
@@ -306,8 +355,10 @@ class Panel:
             if len(items) != len(paths):
                 raise Fault("duplicate")
             self.files = items
+            self.consent.set(False)
+            self.clear_btn.config(state="normal")
             self.chosen.config(
-                text=str(len(items)) + " 个文件  ·  " + ", ".join(items)[:56]
+                text=str(len(items)) + " 个文件  ·  " + ", ".join(items)[:22]
             )
         except Exception as ex:
             self.warn(ex)
@@ -328,52 +379,58 @@ class Panel:
                 s.strip() for s in self.required.get().split("|") if s.strip()
             ]
         return dict(
-            first=self.first.get().lower(),
+            first=("auto", "codex", "gemini")[self.first.current()],
+            threshold=int(self.threshold.get().rstrip("%")) / 100,
+            max_handoffs=self.limit.current(),
+            auto_repair=self.repair.get(),
             policy="local_only",
             goal=self.goal.get().strip(),
             inputs=self.files,
             steps=steps,
         )
 
-    def submit(self):
-        if not self.consent.get():
-            return messagebox.showinfo("AI Relay", "请先确认本次任务的共享范围。")
-        try:
-            root = create(self.task())
-            launch(root)
-            self.consent.set(False)
-            self.note.select(self.manage)
-            self.update_tasks()
-            self.tree.selection_set(root.name)
-            self.tree.see(root.name)
-        except Exception as ex:
-            self.warn(ex)
-
-    def import_json(self):
-        path = filedialog.askopenfilename(
-            title="选择任务 JSON 文件（如 examples/kinetics_pipeline.json）",
-            filetypes=[("JSON files", "*.json"), ("All files", "*.*")],
-        )
-        if not path:
+    def preview(self, root, state):
+        accepted = state["accepted"]
+        if not accepted:
             return
-        try:
-            spec = load(Path(path))
-            from relay import validate
+        steps = self.tasks[root.name]["steps"]
+        # Keep the list fixed even when the worker advances in the background.
+        choices = [
+            f"第 {n + 1} 步   ·   {engine_name(record['engine'])}   ·   {steps[n]['file']}"
+            for n, record in enumerate(accepted)
+        ]
+        win = tk.Toplevel(self.r, bg=BG)
+        win.title("AI Relay  ·  已验收快照")
+        win.transient(self.r)
+        win.geometry("730x510")
+        win.minsize(500, 300)
+        win.bind("<Escape>", lambda e: win.destroy())
+        content = card(win, expand=True, padx=16, pady=16)
+        line = row(content)
+        left(label(line, "只读预览", 16, INK, True))
 
-            validate(spec)
-            if not messagebox.askyesno(
-                "确认导入并托管",
-                f"确认提交该多步任务并允许 Codex 与 Gemini 处理其中内容？\n\n目标：{spec['goal'][:80]}\n步骤数：{len(spec['steps'])}",
-            ):
+        def copy():
+            self.r.clipboard_clear()
+            self.r.clipboard_append(text.get("1.0", "end-1c"))
+            copy_btn.config(text="已复制")
+
+        copy_btn = right(button(line, "复制内容", copy, True))
+        pick = combo(line, choices, 25, len(choices) - 1)
+        pick.pack(fill="x", expand=True)
+        text = reader(content)
+
+        def display(event=None):
+            try:
+                body, _ = read_snapshot(root, accepted[pick.current()])
+            except (Fault, OSError, ValueError, KeyError, TypeError):
+                replace_text(text, "快照读取或校验失败。")
+                copy_btn.config(state="disabled", text="复制内容")
                 return
-            root = create(spec)
-            launch(root)
-            self.note.select(self.manage)
-            self.update_tasks()
-            self.tree.selection_set(root.name)
-            self.tree.see(root.name)
-        except Exception as ex:
-            self.warn(ex)
+            replace_text(text, body)
+            copy_btn.config(state="normal", text="复制内容")
+
+        pick.bind("<<ComboboxSelected>>", display)
+        display()
 
     def action(self, mode):
         if not self.tree.selection():
@@ -381,9 +438,21 @@ class Panel:
         root = HOME / "runs" / self.tree.selection()[0]
         try:
             s = load(root / "STATE.json")
+            if mode == "preview":
+                self.preview(root, s)
             if mode == "pause" and s["status"] != "done":
                 write(root / "pause", "pause")
             if mode == "resume" and s["status"] != "done":
+                if (root / "service").is_dir():
+                    try:
+                        with exclusive(root / "service"):
+                            pass
+                    except Fault as exc:
+                        if exc.kind != "busy":
+                            raise
+                        return messagebox.showinfo(
+                            "AI Relay", "后台任务仍在运行或等待额度恢复，无需重复启动。"
+                        )
                 launch(root, True)
             if mode == "folder":
                 open_folder(root)
@@ -398,90 +467,209 @@ class Panel:
         except Exception as ex:
             self.warn(ex)
 
+    def submit(self):
+        if not self.consent.get():
+            return messagebox.showinfo("AI Relay", "请先确认本次任务的共享范围。")
+        self.start(self.task())
+
+    def import_json(self):
+        path = filedialog.askopenfilename(
+            title="选择任务 JSON 文件", filetypes=[("JSON", "*.json")]
+        )
+        if not path:
+            return
+        try:
+            spec = load(Path(path))
+            validate(spec)
+        except Exception as ex:
+            self.warn(ex)
+            return
+        retry = "每步最多自动重试一次" if spec.get("auto_repair") else "关闭自动修正"
+        if messagebox.askyesno(
+            "确认导入并托管",
+            f"允许 Codex 与 Gemini 处理此任务和其中的文本？\n\n{spec['goal'][:100]}\n"
+            f"{len(spec['steps'])} 步  ·  {len(spec['inputs'])} 个输入文件  ·  {retry}\n"
+            f"首发 {engine_name(spec['first'])}  ·  最多换手 {spec.get('max_handoffs', 4)} 次",
+        ):
+            self.start(spec)
+
+    def start(self, spec):
+        try:
+            root = create(spec)
+            launch(root)
+            self.consent.set(False)
+            self.filter.current(0)
+            self.query.set("")
+            self.show(1)
+            self.tree.selection_set(root.name)
+            self.tree.see(root.name)
+        except Exception as ex:
+            self.warn(ex)
+
+    def toggle_auto(self):
+        try:
+            HOME.mkdir(parents=True, exist_ok=True)
+            write(self.settings, encode({"auto_refresh": self.auto.get()}))
+        except OSError as exc:
+            self.warn(exc)
+        if self.auto.get():
+            self.refresh()
+
     def refresh(self):
+        if self.refreshing or self.offline:
+            return
+        self.refreshing = set(self.side.meters)
+        self.side.refresh.config(state="disabled", text="正在查询…")
+        self.side.stamp.config(text="更新中")
+
+        def work(name):
+            try:
+                with tempfile.TemporaryDirectory() as folder:
+                    windows = Engines().probe(name, Path(folder))
+                    left, reset = health(windows, time.time())
+                    item = dict(remaining_fraction=left, resets_at=reset)
+            except Fault as exc:
+                item = dict(error=exc.kind)
+            except Exception:
+                item = dict(error="probe_failed")
+            self.q.put((self.display_usage, {name: item}))
+
+        for name in self.side.meters:
+            threading.Thread(target=work, args=(name,), daemon=True).start()
+
+    def display_usage(self, data):
+        for name, item in data.items():
+            self.refreshing.discard(name)
+            self.side.meters[name].show(
+                item.get("remaining_fraction"),
+                item.get("resets_at"),
+                reason(item.get("error", "")),
+            )
         if self.refreshing:
             return
-        self.refreshing = True
-        self.usage.config(text="正在读取订阅额度…")
-
-        def work():
-            ret = []
-            for who in ["codex", "gemini"]:
-                try:
-                    with tempfile.TemporaryDirectory() as cwd:
-                        vals = Engines().probe(who, Path(cwd))
-                        v, _ = health(vals, time.time())
-                        info = "未知" if v is None else f"{v:.0%}"
-                except Fault as ex:
-                    info = reason(ex.kind)
-                except Exception:
-                    info = "不可用"
-                ret.append(who.title() + "  " + info)
-            self.q.put("剩余   " + "    ·    ".join(ret))
-
-        threading.Thread(target=work, daemon=True).start()
+        self.side.stamp.config(text=time.strftime("%H:%M 更新"))
+        self.side.refresh.config(state="normal", text="刷新额度")
+        self.next_refresh = time.monotonic() + 300
 
     def update_tasks(self):
-        runs_dir = HOME / "runs"
-        if not runs_dir.exists():
-            return
-        for root in sorted(runs_dir.glob("*")):
+        current = {}
+        for root in sorted((HOME / "runs").glob("*"), reverse=True):
             try:
                 s = load(root / "STATE.json")
                 if root.name not in self.tasks:
                     self.tasks[root.name] = load(root / "TASK.json")
                 task = self.tasks[root.name]
-                values = (
-                    task["goal"][:38],
-                    s["engine"].title(),
-                    f"{s['step']} / {len(task['steps'])}",
-                    s["switches"],
-                    LABELS.get(s["status"], s["status"]),
-                )
-                if not self.tree.exists(root.name):
-                    self.tree.insert("", 0, iid=root.name, values=values)
-                else:
-                    self.tree.item(root.name, values=values)
-                if self.tree.selection() != (root.name,):
+                if not isinstance(task.get("goal"), str) or not task.get("steps"):
                     continue
-                sign = (root.name, len(s["events"]), (root / "pause").exists())
-                if sign == self.signature:
+                if not all(
+                    k in s for k in ("engine", "status", "step", "switches", "events")
+                ):
                     continue
-                self.signature = sign
-                details = reason(s["reason"])
-                if s["status"] == "waiting":
-                    details += "  " + time.strftime(
-                        "%m-%d %H:%M", time.localtime(s["wake"])
-                    )
-                if sign[-1] and s["status"] not in ("paused", "done"):
-                    details = "当前步骤结束后暂停"
-                self.info.config(text=root.name + "    " + details)
-                self.log.config(state="normal")
-                self.log.delete("1.0", "end")
-                for ev in s["events"][-100:]:
-                    self.log.insert(
-                        "end",
-                        time.strftime("%H:%M:%S", time.localtime(ev["at"]))
-                        + "    "
-                        + ev["engine"].title()
-                        + "    "
-                        + LABELS[ev["status"]]
-                        + "   "
-                        + reason(ev["reason"])
-                        + "\n",
-                    )
-                self.log.see("end")
-                self.log.config(state="disabled")
-            except (OSError, KeyError, ValueError):
+                current[root.name] = (s, (root / "pause").exists())
+            except (OSError, ValueError, AttributeError, TypeError):
                 continue
+        self.states = current
+        self.render_tasks()
+
+    def render_tasks(self):
+        query = self.query.get().casefold().strip()
+        visible = []
+        count = 0
+        for ident, (s, _) in self.states.items():
+            task = self.tasks[ident]
+            status = s["status"]
+            group = {"paused": 2, "done": 3}.get(status, 1)
+            count += group == 1
+            if (
+                self.filter.current() not in (0, group)
+                or query not in (task["goal"] + " " + ident).casefold()
+            ):
+                continue
+            values = (
+                "  " + task["goal"][:48],
+                engine_name(s["engine"]),
+                f"{s['step']} / {len(task['steps'])}",
+                s["switches"],
+                LABELS.get(status, status),
+            )
+            options = dict(
+                values=values, tags=({1: "active", 2: "alert", 3: "good"}[group],)
+            )
+            if not self.tree.exists(ident):
+                self.tree.insert("", 0, iid=ident, **options)
+            else:
+                self.tree.item(ident, **options)
+            visible.append(ident)
+        if tuple(visible) != self.tree.get_children():
+            self.tree.set_children("", *visible)
+        selection = self.tree.selection()
+        if visible and (not selection or selection[0] not in visible):
+            self.tree.selection_set(visible[0])
+        self.summary.config(text=f"{count} 进行中   /   共 {len(self.states)} 项")
+        self.detail()
+
+    def detail(self):
+        sel = self.tree.selection()
+        if not sel or sel[0] not in self.states:
+            self.signature = None
+            self.info.config(
+                text="没有匹配的任务"
+                if self.states
+                else "还没有任务，先在「新建任务」中填入示例。"
+            )
+            replace_text(self.log, "")
+            for b in self.actions.values():
+                b.config(state="disabled")
+            return
+        ident = sel[0]
+        s, pending = self.states[ident]
+        sign = (ident, len(s["events"]), s["status"], pending)
+        if self.signature == sign:
+            return
+        self.signature = sign
+        status = s["status"]
+        for key, b in self.actions.items():
+            active = {
+                "result": status == "done",
+                "pause": status not in ("done", "paused") and not pending,
+                "resume": status != "done",
+                "folder": True,
+                "preview": bool(s.get("accepted")),
+            }[key]
+            b.config(state="normal" if active else "disabled")
+        detail = reason(s.get("reason", ""))
+        if status == "waiting":
+            detail += "  " + time.strftime("%m-%d %H:%M", time.localtime(s["wake"]))
+        if pending and status not in ("paused", "done"):
+            detail = "当前步骤结束后暂停"
+        self.info.config(text="执行记录    ·    " + ident + "    " + detail)
+        lines = []
+        events = s["events"][-100:]
+        for ev in events:
+            ts = time.strftime("%H:%M:%S", time.localtime(ev["at"]))
+            name = engine_name(ev["engine"])
+            event = LABELS.get(ev["status"], ev["status"])
+            lines.append(f"{ts}\t{name}\t{event}\t{reason(ev.get('reason', ''))}")
+        replace_text(self.log, "\n".join(lines))
+        for i, ev in enumerate(events, 1):
+            if ev["status"] in ("handoff", "done"):
+                self.log.tag_add(ev["status"], f"{i}.0", f"{i}.end")
+        self.log.see("end")
 
     def tick(self):
-        self.update_tasks()
+        self.r.after(1500, self.tick)
+        while not self.q.empty():
+            callback, value = self.q.get_nowait()
+            callback(value)
+        if self.page == 1:
+            self.update_tasks()
+        if (
+            self.auto.get()
+            and time.monotonic() >= self.next_refresh
+            and self.r.state() in ("normal", "zoomed")
+        ):
+            self.refresh()
         self.chats.tick()
-        if not self.q.empty():
-            self.usage.config(text=self.q.get())
-            self.refreshing = False
-        self.r.after(1600, self.tick)
 
     def quit(self):
         self.tray.close()
@@ -490,13 +678,12 @@ class Panel:
 
 if __name__ == "__main__":
     root = tk.Tk()
-    if "--self-test" in sys.argv or "--tray" in sys.argv:
+    testing = "--self-test" in sys.argv
+    if testing or "--tray" in sys.argv:
         root.withdraw()
-    panel = Panel(root)
-    if "--self-test" in sys.argv:
+    panel = Panel(root, offline=testing)
+    if testing:
         panel.example()
-        from relay import validate
-
         validate(panel.task())
         print("tray", panel.tray.active, "steps", len(panel.task()["steps"]))
         root.after(300, panel.quit)

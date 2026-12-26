@@ -2,12 +2,29 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import messagebox
 
 import desktop as d
-from relay import load
+from relay import Fault, exclusive, load
+from ui import (
+    INK,
+    MUTED,
+    button,
+    card,
+    check,
+    entry,
+    heading,
+    label,
+    left,
+    reader,
+    replace_text,
+    right,
+    row,
+    table,
+)
 
 
 def start_monitor():
@@ -32,225 +49,276 @@ def start_monitor():
     )
 
 
+def enabled_chats():
+    result = set()
+    for flag in d.BASE.glob("*/enabled"):
+        name, _, ident = flag.parent.name.partition("-")
+        if name in d.NAMES and d.ID.fullmatch(ident) and flag.is_file():
+            result.add((name, ident))
+    return result
+
+
+def ensure_monitor():
+    """Never create a subscription. The monitor holds this lock for its lifetime."""
+    active = enabled_chats()
+    if not active:
+        return "未开启监听"
+    try:
+        with exclusive(d.BASE):
+            pass
+    except Fault as exc:
+        if exc.kind != "busy":
+            raise
+        return f"监听服务运行中  ·  {len(active)}"
+    start_monitor()
+    return "正在恢复监听…"
+
+
+def pinned(rows, active):
+    by_id = {(source, ident): title for source, ident, title in rows}
+    for pair in sorted(active):
+        by_id.setdefault(pair, "已授权的历史对话")
+    return sorted(by_id.items(), key=lambda item: item[0] not in active)
+
+
 class Chats:
-    def __init__(self, panel):
+    def __init__(self, panel, tab):
         self.panel = panel
         self.root = panel.r
-        self.tab = tk.Frame(panel.note, bg="white", padx=16, pady=10)
-        panel.note.add(self.tab, text="桌面聊天")
-        self.rows = {}
-        self.status = tk.StringVar(value="选择会话，开启后监听新的额度中断。")
-        bar = tk.Frame(self.tab, bg="white")
-        bar.pack(fill="x")
-        self.toggle = tk.Button(
-            bar,
-            text="开启自动接力",
-            command=self.switch,
-            bg="#006f65",
-            fg="white",
-            padx=10,
-            pady=5,
-            relief="flat",
-        )
-        self.toggle.pack(side="right")
-        tk.Button(
-            bar, text="刷新列表", command=self.refresh, padx=10, pady=5, relief="flat"
-        ).pack(side="right", padx=8)
-        tk.Button(
-            bar,
-            text="复制续答",
-            command=self.copy_answer,
-            padx=10,
-            pady=5,
-            relief="flat",
-        ).pack(side="right")
-        tk.Label(
-            bar,
-            text="按会话授权  ·  仅发送最近的用户与助手文字",
-            bg="white",
-            fg="#163746",
-            font=("Microsoft YaHei UI", 10),
-        ).pack(side="left")
-        self.tree = ttk.Treeview(
-            self.tab,
-            columns=("source", "title", "id", "state"),
-            show="headings",
-            height=6,
-            selectmode="browse",
-        )
-        for k, title, width in [
-            ("source", "来源", 80),
-            ("title", "对话", 280),
-            ("id", "会话编号", 200),
-            ("state", "自动接力", 115),
-        ]:
-            self.tree.heading(k, text=title)
-            self.tree.column(k, width=width, stretch=k in ("title", "id"))
-        sc = ttk.Scrollbar(self.tab, command=self.tree.yview)
-        self.tree.configure(yscrollcommand=sc.set)
-        sc.pack(side="right", fill="y")
-        self.tree.pack(fill="both", expand=True, pady=8)
-        self.tree.bind("<<TreeviewSelect>>", lambda e: self.update())
-        self.info = tk.Label(
-            self.tab,
-            textvariable=self.status,
-            bg="white",
-            fg="#506778",
-            wraplength=790,
-            justify="left",
-            anchor="w",
-        )
-        self.info.pack(fill="x")
-        self.answer = tk.Text(
-            self.tab,
-            wrap="word",
-            height=6,
-            font=("Microsoft YaHei UI", 10),
-            bg="#eff4f5",
-            fg="#163746",
-            padx=9,
-            pady=7,
-            relief="flat",
-            state="disabled",
-        )
-        self.answer.pack(fill="both", expand=True, pady=8)
+        self.rows = []
         self.last = None
         self.busy = False
-        self.panel.note.bind("<<NotebookTabChanged>>", self.open_tab, add="+")
-
-    def open_tab(self, event):
-        if self.panel.note.select() == str(self.tab) and not self.rows:
-            self.refresh()
+        self.switching = False
+        self.next_check = 0
+        self.next_list = 0
+        tools = heading(
+            tab, "桌面聊天", "仅在已授权的对话因订阅额度耗尽而中断时，交给另一端续答。"
+        )
+        self.reload = right(button(tools, "刷新列表", self.refresh), 0)
+        main = card(tab, expand=True)
+        bar = row(main)
+        left(label(bar, "查找会话", 14, INK, True))
+        self.query = tk.StringVar()
+        self.only = tk.BooleanVar(value=False)
+        right(check(bar, "只看已开启", self.only, self.update))
+        entry(bar, textvariable=self.query).pack(fill="x", expand=True, ipady=6)
+        self.tree = table(
+            main,
+            [
+                ("source", "来源", 88),
+                ("title", "对话", 0),
+                ("id", "会话编号", 152),
+                ("state", "自动接力", 102),
+            ],
+        )
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self.detail())
+        self.query.trace_add("write", lambda *_: self.update())
+        line = row(main, (4, 0))
+        self.note = left(label(line, "", 13, MUTED))
+        self.toggle = right(button(line, "开启自动接力", self.switch, True), 0)
+        bottom = card(tab, expand=True, pady=(14, 0))
+        bar = row(bottom)
+        left(label(bar, "接手续答", 16, INK, True))
+        self.copy = right(button(bar, "复制续答", self.copy_answer), 0)
+        self.status = tk.StringVar()
+        label(
+            bottom,
+            textvariable=self.status,
+            size=13,
+            color=MUTED,
+            justify="left",
+            anchor="w",
+            wraplength=590,
+        ).pack(fill="x", pady=(6, 0))
+        self.answer = reader(bottom)
+        self.records = {}
+        self.detail()
 
     def refresh(self):
-        if self.busy:
+        if self.busy or self.panel.offline:
             return
         self.busy = True
-        self.status.set("正在读取本机会话列表…")
+        self.reload.config(text="读取中…", state="disabled")
 
         def work():
             try:
                 rows = d.list_chats()
-                self.root.after(0, self.display, rows)
             except Exception:
-                self.root.after(0, self.display, [])
+                rows = None
+            self.panel.q.put((self.display, rows))
 
         threading.Thread(target=work, daemon=True).start()
 
     def display(self, rows):
         self.busy = False
-        selected = self.tree.selection()
-        self.tree.delete(*self.tree.get_children())
-        self.rows = {}
-        for source, ident, title in rows:
-            key = source + "-" + ident
-            if key in self.rows:
-                continue
-            self.rows[key] = (source, ident)
-            self.tree.insert(
-                "", "end", iid=key, values=(d.NAMES[source], title[:60], ident, "关闭")
-            )
-        if selected and selected[0] in self.rows:
-            self.tree.selection_set(selected[0])
-        self.status.set(
-            "选择会话，开启后监听新的额度中断。" if rows else "暂无可用会话，请刷新。"
-        )
-        self.last = None
+        self.next_list = time.monotonic() + 60
+        self.reload.config(text="刷新列表", state="normal")
+        if rows is not None:
+            self.rows = rows
         self.update()
-
-    def switch(self):
-        if not self.tree.selection():
-            return
-        source, ident = self.rows[self.tree.selection()[0]]
-        folder = d.path_for(source, ident)
-        if (folder / "enabled").exists():
-            d.disable(source, ident)
-            self.update()
-            return
-        if not messagebox.askyesno(
-            "启用自动接力",
-            f"将这条 {d.NAMES[source]} 会话的最近文字交给 {d.NAMES[d.OTHER[source]]} 续答？\n\n{ident}\n\n仅在明确的订阅额度中断后发送，最多 8 条文字消息。结果显示在本面板。",
-        ):
-            return
-        self.toggle.config(state="disabled")
-
-        def work():
-            try:
-                d.enable(source, ident)
-                start_monitor()
-                message = ""
-            except Exception as ex:
-                message = "开启失败 · " + getattr(ex, "kind", type(ex).__name__)
-            self.root.after(0, self.switched, message)
-
-        threading.Thread(target=work, daemon=True).start()
-
-    def switched(self, message):
-        self.toggle.config(state="normal")
-        self.update()
-        if message:
-            messagebox.showwarning("AI Relay", message)
+        if rows is None:
+            self.note.config(text="读取失败，已保留本地列表")
 
     def update(self):
-        for key, (source, ident) in self.rows.items():
+        active = enabled_chats()
+        query = self.query.get().strip().casefold()
+        records = {}
+        for (source, ident), title in pinned(self.rows, active):
+            flag = (source, ident) in active
+            if (self.only.get() and not flag) or query not in (
+                source + " " + title + " " + ident
+            ).casefold():
+                continue
+            key = source + "-" + ident
             folder = d.path_for(source, ident)
-            flag = (folder / "enabled").exists()
             try:
                 state = (
                     load(folder / "state.json")
-                    if (folder / "state.json").exists()
+                    if (folder / "state.json").is_file()
                     else {}
                 )
+                if not isinstance(state, dict) or any(
+                    not isinstance(state.get(k, ""), str)
+                    for k in ("status", "target", "reason", "answer")
+                ):
+                    raise TypeError
                 warning = (
                     (folder / "warning").read_text(encoding="utf8")
                     if (folder / "warning").exists()
                     else ""
                 )
-            except OSError:
-                continue
-            status = state.get("status", "")
-            desc = {
-                "watching": "监听中",
-                "sending": "正在接手",
-                "paused": "已暂停",
-                "done": "已接手",
-            }.get(status, "关闭")
+            except (ValueError, OSError, TypeError):
+                state, warning = {}, "本地记录读取失败"
+            desc, tag = {
+                "watching": ("监听中", "active"),
+                "sending": ("正在接手", "active"),
+                "paused": ("已暂停", "alert"),
+                "done": ("已接手", "good"),
+            }.get(state.get("status"), ("待确认", "alert"))
             if warning:
-                desc = "待确认"
+                desc, tag = "待确认", "alert"
             if not flag:
-                desc = "关闭"
-            self.tree.set(key, "state", desc)
-            if self.tree.selection() != (key,):
-                continue
-            self.toggle.config(text="关闭自动接力" if flag else "开启自动接力")
-            detail = ident + "  ·  " + desc
-            if state.get("target_id"):
-                detail += (
-                    "\n"
-                    + d.NAMES[state["target"]]
-                    + (" CLI" if state["target"] == "gemini" else "")
-                    + "  "
-                    + state["target_id"]
-                )
-            if warning or state.get("reason"):
-                reason = warning or state["reason"]
-                detail += "  ·  " + {"dispatch_interrupted":"派单中断，请核对目标会话"}.get(reason,reason)
-            self.status.set(detail)
+                desc, tag = "关闭", "off"
+            records[key] = (source, ident, flag, desc, state, warning)
+            options = dict(
+                values=(
+                    d.NAMES[source],
+                    " ".join(title.split())[:60],
+                    ident[:8] + "…" + ident[-6:],
+                    desc,
+                ),
+                tags=(tag,),
+            )
+            if self.tree.exists(key):
+                self.tree.item(key, **options)
+            else:
+                self.tree.insert("", "end", iid=key, **options)
+        self.records = records
+        if tuple(records) != self.tree.get_children():
+            self.tree.set_children("", *records)
+        sel = self.tree.selection()
+        if records and (not sel or sel[0] not in records):
+            self.tree.selection_set(next(iter(records)))
+        self.note.config(
+            text=f"已开启 {len(active)} 条    ·    显示 {len(records)} 条会话"
+            if records
+            else "没有匹配的会话"
+        )
+        self.detail()
+
+    def detail(self):
+        selected = self.tree.selection()
+        key = selected[0] if selected else None
+        answer = ""
+        if key not in self.records:
+            self.toggle.config(state="disabled", text="开启自动接力")
+            self.status.set("选择会话查看接力状态和续答。")
+        else:
+            source, ident, flag, desc, state, warning = self.records[key]
+            self.toggle.config(
+                text="关闭自动接力" if flag else "开启自动接力",
+                state="disabled" if self.switching else "normal",
+            )
+            text = f"{d.NAMES[source]}    {ident}    ·    {desc}"
+            target = state.get("target")
+            if state.get("target_id") and target in d.NAMES:
+                text += f"\n→  {d.NAMES[target]}    {state['target_id']}"
+            reason = warning or state.get("reason")
+            if reason and flag:
+                text += "  ·  " + {
+                    "dispatch_interrupted": "派单中断，请核对目标会话",
+                    "quota_unconfirmed": "尚未确认额度耗尽",
+                    "target_limit": "接手端暂无可用额度",
+                    "sensitive": "含疑似敏感内容",
+                    "attachment": "含附件，无法接力",
+                    "context": "上下文超限",
+                    "auth": "请登录 CLI",
+                }.get(reason, reason)
+            self.status.set(text)
             answer = state.get("answer", "")
-            if self.last != (key, answer):
-                self.last = (key, answer)
-                self.answer.config(state="normal")
-                self.answer.delete("1.0", "end")
-                self.answer.insert("1.0", answer)
-                self.answer.config(state="disabled")
+        if self.last != (key, answer):
+            self.last = (key, answer)
+            self.copy.config(state="normal" if answer else "disabled")
+            replace_text(self.answer, answer)
+
+    def switch(self):
+        sel = self.tree.selection()
+        if not sel or sel[0] not in self.records or self.switching:
+            return
+        source, ident, flag, *_ = self.records[sel[0]]
+        if flag:
+            try:
+                d.disable(source, ident)
+            except OSError as ex:
+                self.panel.warn(ex)
+            self.next_check = 0
+            self.update()
+            return
+        if not messagebox.askyesno(
+            "启用自动接力",
+            f"将这条 {d.NAMES[source]} 会话的最近文字交给 {d.NAMES[d.OTHER[source]]} 续答？\n\n{ident}\n\n"
+            "仅在明确的订阅额度中断后发送，最多 8 条文字消息（24 KB）和本回合已有的接力备注（最多 4 KB）。结果显示在本面板。",
+        ):
+            return
+        self.switching = True
+        self.toggle.config(state="disabled")
+
+        def work():
+            try:
+                d.enable(source, ident)
+                message = ""
+            except Exception as ex:
+                message = "开启失败 · " + getattr(ex, "kind", type(ex).__name__)
+            self.panel.q.put((self.switched, message))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def switched(self, message):
+        self.switching = False
+        self.next_check = 0
+        self.update()
+        if message:
+            messagebox.showwarning("AI Relay", message)
 
     def copy_answer(self):
         text = self.answer.get("1.0", "end-1c").strip()
-        if not text:
-            return
-        self.root.clipboard_clear()
-        self.root.clipboard_append(text)
-        self.status.set("已将续答内容复制到剪贴板。")
+        if text:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            self.status.set("已将续答内容复制到剪贴板。")
 
     def tick(self):
-        self.update()
+        if self.panel.offline:
+            return
+        now = time.monotonic()
+        if now >= self.next_check:
+            try:
+                text = ensure_monitor()
+            except (Fault, OSError):
+                text = "监听启动失败，稍后重试"
+            self.panel.side.monitor.config(text=text)
+            self.next_check = now + 30
+        if self.panel.page == 2 and self.root.state() in ("normal", "zoomed"):
+            if now >= self.next_list:
+                self.refresh()
+            self.update()

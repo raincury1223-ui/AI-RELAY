@@ -12,18 +12,18 @@ These screenshots show the Windows application. Task names, conversation IDs, re
 
 **New task (新建任务)** · Enter one step per line, choose a starting model, and name the output file. This example checks that the final text includes `GPa`.
 
-![New task with two writing steps and a required term](docs/images/new-task.jpg)
+![New task with two writing steps and a required term](docs/images/new-task.png)
 
 <details>
 <summary>View task history and the desktop chat switch</summary>
 
 **Tasks and results (任务与结果)** · The selected task completed two steps with one handoff from Codex to Gemini.
 
-![Task list and execution log showing the handoff](docs/images/task-history.jpg)
+![Task list and execution log showing the handoff](docs/images/task-history.png)
 
 **Desktop chats (桌面聊天)** · Enable or disable automatic continuation for each chat. Select the original chat to see the reply and new conversation ID.
 
-![Desktop chat list with per-chat status and a Gemini reply](docs/images/desktop-chat.jpg)
+![Desktop chat list with per-chat status and a Gemini reply](docs/images/desktop-chat.png)
 
 </details>
 
@@ -40,7 +40,7 @@ python -B -m unittest discover -v
 python -B panel.py
 ```
 
-Click **Refresh quota (刷新额度)**. If a CLI is not on `PATH`, point `AI_RELAY_CODEX_BIN` or `AI_RELAY_AGY_BIN` to the executable (or save the `codex.exe` path in `codex.path` in the project root). Run `agy models` to check available models: the adapter defaults to `gemini-4-neon-high`, and you can override it via `AI_RELAY_GEMINI_MODEL` (for example `gemini-4-hydrogen`) or per task with `"gemini_model"` in `TASK.json`.
+The sidebar queries each provider separately and shows the lowest remaining fraction across its quota windows and the associated reset time. By default, the visible dashboard refreshes every five minutes. You can turn this off in the sidebar. Your preference is saved locally. If a CLI is not on `PATH`, point `AI_RELAY_CODEX_BIN` or `AI_RELAY_AGY_BIN` to the executable (or save the `codex.exe` path in `codex.path` in the project root). Run `agy models` to check available models: the adapter defaults to `gemini-4-neon-high`, and you can override it via `AI_RELAY_GEMINI_MODEL` (for example `gemini-4-hydrogen`) or per task with `"gemini_model"` in `TASK.json`.
 
 ## Two ways to hand off work
 
@@ -48,21 +48,34 @@ Click **Refresh quota (刷新额度)**. If a CLI is not on `PATH`, point `AI_REL
 
 1. Open **New task (新建任务)** and click **Load example (填入示例)**, enter steps manually, or click **Import JSON task (导入 JSON 任务)** to load a multi-file pipeline such as [`examples/kinetics_pipeline.json`](examples/kinetics_pipeline.json). You can attach UTF-8 text or code files.
 2. Under **Required in final output (最终必须包含)**, enter terms to check, separated by `|`. Confirm that both providers may process the selected text and click **Start (开始托管)**.
-3. Track progress under **Tasks and results (任务与结果)**. Click **View results (查看结果)** to open the output folder. Review the files before merging them into your project.
+3. Under **Tasks and results (任务与结果)**, filter by goal, ID or status. **Preview snapshots (预览快照)** lets you read and copy any verified step, even while paused. Click **View results (查看结果)** to open the output folder. Review the files before merging them into your project.
+
+#### Routing settings
+
+| Control | JSON example | Behavior |
+| --- | --- | --- |
+| Starting provider | `"first": "auto"` | The dashboard defaults to checking both providers at dispatch and selecting the highest known remaining fraction. Codex wins ties. The first choice costs no handoff. You can also specify `codex` or `gemini`. |
+| Threshold | `"threshold": 0.1` | Switch between steps when the current provider is at or below 10% and the other is above 10%. |
+| Handoff limit | `"max_handoffs": 4` | Choose 0–16. A required switch beyond the limit pauses the task. |
+| Retry invalid output | `"auto_repair": true` | Off by default. Allows one additional attempt per step after a format or validation failure. This uses quota. |
+
+If neither provider has a confirmed positive fraction at automatic selection, AI Relay waits when both are exhausted and otherwise pauses. Retries start from the last accepted inputs. Rejected drafts stay local. When enabled, this option includes `contains`, `not_contains` and `min_chars` in the request. The `exact` and `regex` checks stay local.
 
 Each step produces a complete new version of one file. AI Relay saves a snapshot after validation and passes the latest accepted version to the next worker. It supports `min_chars`, `contains`, `not_contains` (e.g., blocking `TODO`), multiline `regex`, optional `exact` matches, and automatic Python or JSON syntax validation. Generated code is never executed. The default 64 KB payload limit can be raised up to 256 KB via `max_bytes` in `TASK.json`.
 
-AI Relay checks quota between steps. By default, it switches when the current provider has 10% or less remaining and the other provider is above that threshold. If quota runs out mid-step, the other provider can retry the unfinished step. If both are exhausted, the worker waits and checks again. Each task allows up to four handoffs. Temporary HTTP 429 errors get limited retries. Sign-in issues, approval requests, and timeouts pause the task.
+AI Relay checks quota between steps. If quota runs out mid-step, the other provider can retry the unfinished step. If both are exhausted, the worker waits and checks again. Temporary HTTP 429 errors get limited retries. Sign-in issues, approval requests, and timeouts pause the task.
 
 ### Desktop chats
 
 In **Desktop chats (桌面聊天)**, select a conversation, click **Enable automatic handoff (开启自动接力)**, and confirm what you want to share. The switch is off by default. A new turn must fail due to subscription exhaustion, the quota check must confirm exhaustion, and the other provider must have quota available.
 
-AI Relay sends up to eight recent user and assistant text messages, with a combined limit of 24 KB. It excludes attachments, tool logs, and project files. The receiving provider starts a separate conversation. The original window stays unchanged. Codex replies appear in Codex history and Gemini replies in Antigravity CLI history. Both are available in the dashboard.
+Search by title or ID, or check **Enabled only (只看已开启)**. Enabled chats stay at the top, even when no longer in the recent list. The visible chat page refreshes the list every minute.
+
+AI Relay sends up to eight recent user and assistant text messages, with a combined limit of 24 KB. If a checkpoint note is already bound to this exact turn, it can add up to 4 KB. It excludes attachments, tool logs, and project files. The receiving provider starts a separate conversation. The original window stays unchanged. Codex replies appear in Codex history and Gemini replies in Antigravity CLI history. Both are available in the dashboard.
 
 ## Background operation and privacy
 
-Closing the dashboard leaves submitted jobs and enabled monitors running. After signing back into Windows, run `pythonw -B desktop.py monitor` to resume monitoring. The monitor exits when no chat is enabled.
+While open, the dashboard checks the monitor lock every 30 seconds and attempts to restart a missing monitor only if a chat is enabled. Closing the dashboard stops these checks and leaves submitted jobs and enabled monitors running. After signing back into Windows, run `pythonw -B desktop.py monitor` to resume monitoring. The monitor exits when no chat is enabled.
 
 To start the monitor at sign-in and receive Antigravity Stop events, keep the project in a fixed location and run the following command.
 
