@@ -466,6 +466,76 @@ def record_worker_error(root, exc):
         pass
 
 
+_STATE_FIELDS = (
+    ("status", str),
+    ("step", int),
+    ("epoch", int),
+    ("engine", str),
+    ("switches", int),
+    ("accepted", list),
+    ("cooldown", dict),
+    ("probes", dict),
+    ("events", list),
+    ("retries", int),
+    ("waits", int),
+    ("task", str),
+)
+
+
+def _valid_state(s):
+    """Reject wrong-typed fields before they crash inside save()/restore()."""
+    if not isinstance(s, dict) or "wake" not in s:
+        return False
+    for key, typ in _STATE_FIELDS:
+        value = s.get(key)
+        if not isinstance(value, typ) or (typ is int and isinstance(value, bool)):
+            return False
+    wake = s.get("wake")
+    return not isinstance(wake, bool) and isinstance(wake, (int, float))
+
+
+def corrupt_state(root, exc):
+    """Quarantine a damaged STATE.json and build a paused, resumable placeholder.
+
+    The placeholder carries the TASK hash (when TASK.json is valid) so an
+    explicit resume restarts from step 0 instead of failing with "changed".
+    """
+    root = Path(root)
+    record_worker_error(root, exc)
+    state_path = root / "STATE.json"
+    if state_path.is_file() and not _is_link(state_path):
+        try:
+            qdir = root / "quarantine"
+            qdir.mkdir(exist_ok=True)
+            raw = qdir / ("STATE-corrupt-" + uuid.uuid4().hex[:8] + ".raw")
+            raw.write_bytes(state_path.read_bytes()[:524288])
+        except OSError:
+            pass
+    task_hash = ""
+    try:
+        t = load(root / "TASK.json")
+        validate(t)
+        task_hash = sha(encode(t))
+    except Exception:
+        pass
+    return dict(
+        task=task_hash,
+        engine="auto",
+        epoch=0,
+        step=0,
+        switches=0,
+        status="paused",
+        accepted=[],
+        cooldown={},
+        probes={},
+        retries=0,
+        wake=0,
+        reason="corrupt_state",
+        waits=0,
+        events=[],
+    )
+
+
 def pause_run(root):
     """Signal a live worker to pause, or immediately pause an idle/orphaned run."""
     root = Path(root)
@@ -478,10 +548,12 @@ def pause_run(root):
             stack.enter_context(exclusive(root))
             try:
                 s = load(root / "STATE.json")
-                if not isinstance(s, dict):
+                if not _valid_state(s):
                     raise ValueError("invalid state")
             except Exception as exc:
-                record_worker_error(root, exc)
+                relay = Relay(root)
+                relay.s = corrupt_state(root, exc)
+                relay.save("paused", "corrupt_state")
                 (root / "pause").unlink(missing_ok=True)
                 return "paused"
             if s.get("status") not in ("done", "paused"):
@@ -625,48 +697,10 @@ class Relay:
         with exclusive(self.root):
             try:
                 self.s = load(self.root / "STATE.json")
-                if not isinstance(self.s, dict) or any(
-                    k not in self.s
-                    for k in (
-                        "status",
-                        "step",
-                        "epoch",
-                        "engine",
-                        "switches",
-                        "accepted",
-                        "cooldown",
-                        "probes",
-                        "events",
-                    )
-                ):
+                if not _valid_state(self.s):
                     raise ValueError("corrupt state schema")
             except Exception as e:
-                record_worker_error(self.root, e)
-                state_path = self.root / "STATE.json"
-                if state_path.is_file() and not _is_link(state_path):
-                    qdir = self.root / "quarantine"
-                    qdir.mkdir(exist_ok=True)
-                    raw_backup = qdir / f"STATE-corrupt-{uuid.uuid4().hex[:8]}.raw"
-                    try:
-                        raw_backup.write_bytes(state_path.read_bytes()[:524288])
-                    except OSError:
-                        pass
-                self.s = dict(
-                    task="",
-                    engine="auto",
-                    epoch=0,
-                    step=0,
-                    switches=0,
-                    status="paused",
-                    accepted=[],
-                    cooldown={},
-                    probes={},
-                    retries=0,
-                    wake=0,
-                    reason="corrupt_state",
-                    waits=0,
-                    events=[],
-                )
+                self.s = corrupt_state(self.root, e)
                 return self.save("paused", "corrupt_state")
             s = self.s
             if s["status"] == "done":

@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -82,12 +83,15 @@ def is_owned_shortcut(shortcut):
         ).strip()
         info = json.loads(out)
         target_name = Path(info.get("target", "")).name.lower()
-        args = info.get("args", "").lower()
-        return (
-            target_name.startswith("python")
-            and "desktop.py" in args
-            and "monitor" in args
-        )
+        args = info.get("args", "")
+        match = re.fullmatch(r'\s*-B\s+"([^"]+)"\s+monitor\s*', args, re.I)
+        if not match or target_name not in ("python.exe", "pythonw.exe"):
+            return False
+        expected = Path(__file__).resolve().with_name("desktop.py")
+        try:
+            return os.path.samefile(match.group(1), expected)
+        except OSError:
+            return False
     except (subprocess.SubprocessError, OSError, ValueError, TypeError):
         return False
 

@@ -590,6 +590,47 @@ class Tests(unittest.TestCase):
             self.assertEqual(pause_run(root3), "signaled")
             self.assertTrue((root3 / "pause").is_file())
 
+    def test_corrupt_state_resumes_from_first_step(self):
+        write(self.root / "STATE.json", "{corrupt-json")
+        s = Relay(self.root, self.f, lambda: self.f.t, lambda _: None).run()
+        self.assertEqual((s["status"], s["reason"]), ("paused", "corrupt_state"))
+        self.assertEqual(s["step"], 0)
+        done = Relay(self.root, self.f, lambda: self.f.t, lambda _: None).run(
+            resume=True
+        )
+        self.assertEqual(done["status"], "done")
+        self.assertEqual((self.root / "result/value.txt").read_text(), "44")
+
+    def test_corrupt_state_survives_blocked_quarantine_and_wrong_types(self):
+        from relay import encode, pause_run
+
+        root = create(task(), self.base)
+        (root / "quarantine").rmdir()
+        (root / "quarantine").write_text("blocked", encoding="utf-8")
+        write(root / "STATE.json", "{bad")
+        s = Relay(root, self.f, lambda: self.f.t, lambda _: None).run()
+        self.assertEqual((s["status"], s["reason"]), ("paused", "corrupt_state"))
+
+        root2 = create(task(), self.base)
+        st = load(root2 / "STATE.json")
+        st["events"] = {}
+        write(root2 / "STATE.json", encode(st))
+        s2 = Relay(root2, self.f, lambda: self.f.t, lambda _: None).run(
+            resume=True
+        )
+        self.assertEqual((s2["status"], s2["reason"]), ("paused", "corrupt_state"))
+
+        root3 = create(task(), self.base)
+        write(root3 / "STATE.json", "{bad")
+        self.assertEqual(pause_run(root3), "paused")
+        after = load(root3 / "STATE.json")
+        self.assertEqual(
+            (after["status"], after["reason"]), ("paused", "corrupt_state")
+        )
+        self.assertEqual(
+            len(list((root3 / "quarantine").glob("STATE-corrupt-*.raw"))), 1
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

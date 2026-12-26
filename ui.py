@@ -38,7 +38,7 @@ FAULT_MESSAGES = {
     "approval": "需要审批",
     "billing": "需核对计费",
     "interrupted": "上次意外退出",
-    "corrupt_state": "任务状态记录损坏，已隔离原文件并暂停",
+    "corrupt_state": "任务状态记录损坏，原文件已隔离；继续/恢复将从第 1 步重新开始",
     "missing_gemini": "未找到 agy",
     "missing_codex": "未找到 Codex",
     "size": "文本超过大小上限",

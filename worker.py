@@ -78,7 +78,8 @@ def run_worker(root, resume=False):
                             return relay.save("paused", "manual")
                     time.sleep(max(0.1, min(3, s["wake"] - time.time())))
     except Exception as exc:
-        record_worker_error(root, exc)
+        if not (isinstance(exc, Fault) and exc.kind == "busy"):
+            record_worker_error(root, exc)
         raise
 
 
