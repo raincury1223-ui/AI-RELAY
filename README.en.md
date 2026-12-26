@@ -2,15 +2,33 @@
 
 [简体中文](README.md) · [Architecture Spec (RFC-001)](docs/RFC-001.md) · [MIT License](LICENSE) · [Quick start](#quick-start) · [Desktop screenshots](#desktop-screenshots)
 
-**Continue a task across Codex and Gemini on Windows.** AI Relay uses the official CLIs and saves progress locally. You can split a document into steps or enable automatic continuation for a single desktop chat.
+**AI Relay lets Codex and Gemini continue each other's work on Windows.**
 
-Suppose Codex drafts a study guide and runs low on quota. Gemini can pick up the last checked draft, add examples, and save the result in a separate folder. The dashboard shows who handled each step and when the handoff occurred.
+- Individual developers with both subscriptions can run a task in steps or enable automatic continuation for a specific desktop chat.
+- Features are frozen while reliability testing continues. [See which routes have been verified under real quota exhaustion](#reliability-checks).
+- Before enabling handoff, review [scope and limitations](#scope-and-limitations) and [background operation and privacy](#background-operation-and-privacy).
 
 ## Scope and limitations
 
-- **Experimental personal tool & Terms of Service**: AI Relay is an experimental Windows prototype (currently in feature freeze for reliability validation) aimed at individual developers holding active subscriptions to both Codex and Antigravity. Replies are created in a new receiving session rather than injected back into the original chat window. Please verify that automated cross-CLI continuation complies with each provider's Terms of Service before enabling it.
-- **Pinned external CLI contracts**: Core routing relies on **Codex CLI `0.180.0-alpha.5` series** (`app-server` JSON-RPC) and **Antigravity CLI `agy 1.6.3`** (stream-JSON flags and local `.system_generated` transcript files). These are internal client formats rather than guaranteed public APIs; after upgrading either CLI, run `python -B worker.py probe` and `desktop_check.py` first. Protocol mismatches fail closed and pause rather than guessing.
-- **Quality gate, not a malicious-code security boundary**: Running `unittest` inside a Windows AppContainer (where the test runner shares the Python process with tested code) and regex secret screening serve strictly as **engineering quality checks and accidental-leak guardrails**—they cannot prevent in-process code from spoofing test results and are not a security sandbox against adversarial code. **Manual review of `changes.diff` before merging is always the final line of defense.**
+- **Personal use.** This is an experimental tool. The receiver replies in a new session. The original chat window stays unchanged. Check both providers’ subscription terms before enabling automation.
+- **After a CLI upgrade,** run `python -B worker.py probe` to check quota windows, then `python -B desktop_check.py` to verify handoff. **The second command uses both subscriptions and creates test chats.** AI Relay depends on Codex `app-server` JSON-RPC, Antigravity streaming JSON and local `.system_generated` transcripts. These formats can change.
+- **Protocol errors.** Managed tasks enter `paused` when an error prevents further progress. If a quota probe or transcript parser raises an error before desktop dispatch, the monitor writes a `warning` file and the dashboard shows “待确认” (needs attention). It skips that dispatch, keeps the previous state, such as `watching` or `done`, and waits 12 seconds after each pass before checking again. If the state is already `paused`, check the cause and any receiving session before rearming.
+- **Review `changes.diff` before merging.** Tests run in the same Python process as the code under test inside Windows AppContainer. Malicious code can fake a passing result. Secret screening catches only some common formats.
+
+### Reliability checks
+
+As of **2026-12-27**, the local test environment used Windows, Python `3.9.13`, Codex CLI `0.180.0-alpha.5.1` and Antigravity CLI `1.6.3`. Dates below are local to each check. Every route marked “Pending” passed with a simulated interruption and a real receiver. Verification under natural quota exhaustion is still pending.
+
+| Desktop handoff | Natural exhaustion | Evidence |
+| --- | --- | --- |
+| Codex → Gemini, text | Verified once | 2026-12-26, [`daa0388`](https://github.com/raincury1223-ui/AI-RELAY/commit/daa0388663d8b2b41eeb7fe7448763e6d0c4fd1e). The failed turn matched the dispatch receipt and Gemini reply. |
+| Gemini → Codex, text | Pending | 2026-12-26. Codex replied after a simulated interruption. |
+| Repeated transfers | Pending | 2026-12-26. Both receiving transcripts confirmed Codex → Gemini → Codex after two simulated interruptions. |
+| Long context, both directions | Pending | 2026-12-26. Both receivers retrieved the requested information from 95 synthetic messages (about 104 KB). |
+| Workspace repair, both directions | Pending | 2026-12-26. Both receivers fixed faulty drafts in their original sessions and passed the rerun. |
+| Screenshots and documents, both directions | Pending | 2026-12-27, [`8099789`](https://github.com/raincury1223-ui/AI-RELAY/commit/809978945bc062c250b788b05f030bf9b1fabe18). Both receivers recovered random codes. Gemini received OCR text and Codex received an image. |
+
+[See test commands and quota usage](#testing-and-command-line)
 
 ## Desktop screenshots
 
@@ -166,6 +184,8 @@ python -B setup_desktop.py --uninstall
 ```
 
 Task and chat records under `%LOCALAPPDATA%\AI-Relay` contain plaintext inputs and replies. Share only material both providers may process. Automatic screening catches some common secret formats.
+
+For managed task failures, check `runs/<id>/worker-error.log` under that directory for exceptions and tracebacks. If `STATE.json` is damaged, the worker tries to save its first 512 KiB to `runs/<id>/quarantine/STATE-corrupt-*.raw`. **Both files are stored locally in plaintext.** The quarantined copy preserves the original bytes. Check and redact sensitive content before sharing a bug report.
 
 ## Testing and command line
 

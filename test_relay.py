@@ -28,6 +28,8 @@ from relay import (
 def environment(**overrides):
     # patch.dict clears and restores the native environment on exit. On Windows
     # that loses empty GIT_CONFIG_VALUE_* entries inherited by later Git calls.
+    # This mock changes only Python's os.environ mapping. Child processes still
+    # inherit the native environment. Pass env= explicitly to test child overrides.
     return mock.patch.object(os, "environ", {**os.environ, **overrides})
 
 
