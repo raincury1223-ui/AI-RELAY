@@ -21,6 +21,8 @@ from relay import (
     health,
     load,
     move_run,
+    pause_run,
+    record_worker_error,
     run_guard,
     write,
 )
@@ -60,19 +62,24 @@ def start(root, resume=False):
 def run_worker(root, resume=False):
     if not re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{6}", root.name):
         raise Fault("id")
-    with run_guard(root), exclusive(root / "service"):
-        while True:
-            s = Relay(root).run(resume)
-            resume = False
-            if s["status"] != "waiting":
-                return s
-            while time.time() < s["wake"]:
-                if (root / "pause").exists():
-                    with exclusive(root):
-                        relay = Relay(root)
-                        relay.s = load(root / "STATE.json")
-                        return relay.save("paused", "manual")
-                time.sleep(max(0.1, min(3, s["wake"] - time.time())))
+    try:
+        with run_guard(root), exclusive(root / "service"):
+            while True:
+                s = Relay(root).run(resume)
+                resume = False
+                if s["status"] != "waiting":
+                    return s
+                while time.time() < s["wake"]:
+                    if (root / "pause").exists():
+                        with exclusive(root):
+                            relay = Relay(root)
+                            relay.s = load(root / "STATE.json")
+                            (root / "pause").unlink(missing_ok=True)
+                            return relay.save("paused", "manual")
+                    time.sleep(max(0.1, min(3, s["wake"] - time.time())))
+    except Exception as exc:
+        record_worker_error(root, exc)
+        raise
 
 
 def launch(root, resume=False):
@@ -198,7 +205,7 @@ if __name__ == "__main__":
             p.error("invalid id")
         root = HOME / "runs" / args.target
         if args.action == "pause":
-            write(root / "pause", "pause")
+            pause_run(root)
         elif args.action in ("delete", "archive", "restore"):
             if not move_run(root, restore=args.action == "restore"):
                 p.error("run not found")

@@ -356,6 +356,24 @@ class Continuity(unittest.TestCase):
         self.assertNotIn("pending_carry", second)
         self.assertEqual(second["cursor"], first["cursor"])
 
+    def test_profile_change_keeps_carried_follow_context(self):
+        self.config(follow=True)
+        first = self.go("b", "ROOT-UNIQUE-CONTEXT")
+        self.assertEqual(first["hops"], 1)
+        self.assertIn("ROOT-UNIQUE-CONTEXT", first["carry"][0][1])
+        self.model.left = {"gemini": 0, "codex": 0.5}
+        d.configure("codex", self.ident, "long", "", self.token)
+        state = load(self.folder / "state.json")
+        self.assertEqual(state["profile"], "long")
+        self.assertEqual(state["carry"], [list(pair) for pair in first["carry"]])
+        self.assertEqual(state["cursor"], first["cursor"])
+        with patch.object(
+            d, "snapshot", return_value=("c", True, [("user", "child followup")])
+        ):
+            bundle = d.preview("codex", self.ident, "long", "", follow=True)
+        self.assertIn("ROOT-UNIQUE-CONTEXT", bundle.prompt)
+        self.assertEqual(state["hops"], 1)
+
     def test_dashboard_archive_restore_and_consent(self):
         import tkinter as tk
 
@@ -402,3 +420,37 @@ class Continuity(unittest.TestCase):
                 callback(item)
             state = load(self.folder / "state.json")
             self.assertTrue(state["memory"] and state["follow"])
+
+    def test_follow_preserves_fallback_answer_after_rearm_without_duplication(self):
+        self.config(follow=True)
+        d.set_fallback(
+            self.folder,
+            self.token,
+            {"url": "http://127.0.0.1:11434/v1/chat/completions", "model": "local"},
+        )
+        self.model.left = {"codex": 0, "gemini": 0}
+        with patch("desktop.Fallback.ask", return_value="FALLBACK-REPLY-42"):
+            fb_state = self.go("turn-fb", "请给出一句兜底结论")
+        self.assertEqual(
+            (fb_state["status"], fb_state["reason"]), ("paused", "fallback_complete")
+        )
+        with patch.object(
+            d,
+            "recent",
+            return_value=("turn-fb", True, [("user", "请给出一句兜底结论")]),
+        ):
+            d.rearm("codex", self.ident)
+        self.model.left = {"codex": 0, "gemini": 0.5}
+        next_msgs = [
+            ("user", "请给出一句兜底结论"),
+            ("user", "基于上一条结论继续展开"),
+        ]
+        resumed = d.process(
+            self.folder,
+            self.model,
+            inspect=lambda *_: ("turn-next", True, next_msgs),
+        )
+        self.assertEqual(resumed["status"], "done")
+        outbound = self.model.calls[-1][1]
+        self.assertEqual(outbound.count("FALLBACK-REPLY-42"), 1)
+        self.assertIn(["assistant", "FALLBACK-REPLY-42"], [list(x) for x in resumed["carry"]])

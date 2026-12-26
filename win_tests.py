@@ -106,12 +106,18 @@ def attributes(sid, handles):
         bind(kernel, "DeleteProcThreadAttributeList", None, P)(buf)
 
 
-def launch(folder, sid, program, seconds):
+def launch(folder, sid, program, seconds, *, report_pipe=False):
     job = create(None, None)
     require(job)
     process = Process()
     output = bytearray()
     r, wr = os.pipe()
+    wr_open = True
+    nonce = uuid.uuid4().hex if report_pipe else ""
+    rep_output = bytearray()
+    in_r = rep_r = rep_wr = None
+    in_r_open = rep_wr_open = False
+    rep_reader = None
 
     def drain():
         with os.fdopen(r, "rb") as stream:
@@ -121,6 +127,25 @@ def launch(folder, sid, program, seconds):
 
     reader = threading.Thread(target=drain, daemon=True)
     reader.start()
+    if report_pipe:
+        in_r, in_wr = os.pipe()
+        in_r_open = True
+        rep_r, rep_wr = os.pipe()
+        rep_wr_open = True
+        boot = f"{msvcrt.get_osfhandle(rep_wr)}:{nonce}\n".encode("ascii")
+        try:
+            os.write(in_wr, boot)
+        finally:
+            os.close(in_wr)
+
+        def drain_report():
+            with os.fdopen(rep_r, "rb") as stream:
+                for block in iter(lambda: stream.read(8192), b""):
+                    if len(rep_output) <= 65536:
+                        rep_output.extend(block[: 65537 - len(rep_output)])
+
+        rep_reader = threading.Thread(target=drain_report, daemon=True)
+        rep_reader.start()
     try:
         limits = Limits()
         limits.flags = (
@@ -152,11 +177,20 @@ def launch(folder, sid, program, seconds):
             + "\0"
         )
         with open(os.devnull, "rb") as null:
-            os.set_inheritable(null.fileno(), True)
             os.set_inheritable(wr, True)
-            handles = (H * 2)(
-                msvcrt.get_osfhandle(null.fileno()), msvcrt.get_osfhandle(wr)
-            )
+            if report_pipe:
+                os.set_inheritable(in_r, True)
+                os.set_inheritable(rep_wr, True)
+                handles = (H * 3)(
+                    msvcrt.get_osfhandle(in_r),
+                    msvcrt.get_osfhandle(wr),
+                    msvcrt.get_osfhandle(rep_wr),
+                )
+            else:
+                os.set_inheritable(null.fileno(), True)
+                handles = (H * 2)(
+                    msvcrt.get_osfhandle(null.fileno()), msvcrt.get_osfhandle(wr)
+                )
             with attributes(sid, handles) as attrs:
                 si = Startup(
                     cb=c.sizeof(Startup),
@@ -202,8 +236,18 @@ def launch(folder, sid, program, seconds):
             close(process.thread)
             close(process.process)
         close(job)
-        os.close(wr)
+        if in_r_open:
+            os.close(in_r)
+        if rep_wr_open:
+            os.close(rep_wr)
+        if wr_open:
+            os.close(wr)
         reader.join(3)
-    if reader.is_alive():
+        if rep_reader is not None:
+            rep_reader.join(3)
+    if reader.is_alive() or (rep_reader is not None and rep_reader.is_alive()):
         raise Fault("stop_failed")
-    return code.value, output.decode("utf-8", "replace")
+    text = output.decode("utf-8", "replace")
+    if report_pipe:
+        return code.value, text, rep_output.decode("utf-8", "replace"), nonce
+    return code.value, text

@@ -297,3 +297,105 @@ class Dashboard(unittest.TestCase):
                 self.assertFalse(chats.tree.get_children())
             finally:
                 app.quit()
+
+    def test_clear_files_keeps_settings_and_launch_failure_shows_task(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest("Tk display unavailable")
+        root.withdraw()
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(panel, "HOME", Path(tmp)),
+            patch.object(relay, "HOME", Path(tmp)),
+            patch.object(panel.messagebox, "showwarning") as warnings,
+        ):
+            app = panel.Panel(root, offline=True)
+            try:
+                app.effort.set("medium")
+                app.gemini_model.set("gemini-4-hydrogen")
+                app.filename.set("custom-name.md")
+                app.set_fallback(
+                    {
+                        "url": "http://127.0.0.1:11434/v1/chat/completions",
+                        "model": "local",
+                    }
+                )
+                app.set_files({"in.txt": "hello"})
+                app.set_files({})
+                self.assertEqual(app.effort.get(), "medium")
+                self.assertEqual(app.gemini_model.get(), "gemini-4-hydrogen")
+                self.assertEqual(app.filename.get(), "custom-name.md")
+                self.assertIsNotNone(app.fallback)
+                app.goal.insert(0, "demo task")
+                app.steps.insert("1.0", "write a line")
+                app.filename.set("result.md")
+                app.consent.set(True)
+                with patch.object(panel, "launch", side_effect=OSError("spawn failed")):
+                    app.submit()
+                self.assertEqual(app.page, 1)
+                states = list((Path(tmp) / "runs").glob("*/STATE.json"))
+                self.assertEqual(len(states), 1)
+                self.assertEqual(load(states[0])["status"], "ready")
+                self.assertEqual(app.tree.selection(), (states[0].parent.name,))
+                warnings.assert_called()
+            finally:
+                app.quit()
+
+    def test_archive_prevents_double_click_and_dead_pause_updates_immediately(self):
+        import chat_panel
+        import context_panel
+        import ui
+        import workspace_panel
+
+        for key in ("fallback_complete", "workspace_denied", "corrupt_state"):
+            self.assertIn(key, ui.FAULT_MESSAGES)
+            self.assertIn(key, panel.WHY)
+            self.assertIn(key, workspace_panel.ERRORS)
+            self.assertIn(key, context_panel.ERRORS)
+        self.assertEqual(
+            chat_panel.FALLBACK_ERRORS["fallback_complete"],
+            ui.FAULT_MESSAGES["fallback_complete"],
+        )
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest("Tk display unavailable")
+        root.withdraw()
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(panel, "HOME", Path(tmp)),
+            patch.object(relay, "HOME", Path(tmp)),
+        ):
+            app = panel.Panel(root, offline=True)
+            try:
+                r1 = relay.create(dict(task(), goal="task one"))
+                r2 = relay.create(dict(task(), goal="task two"))
+                r3 = relay.create(dict(task(), goal="orphan running"))
+                for r in (r1, r2):
+                    st = load(r / "STATE.json")
+                    st["status"] = "paused"
+                    write(r / "STATE.json", encode(st))
+                st3 = load(r3 / "STATE.json")
+                st3.update(status="running", epoch=1)
+                write(r3 / "STATE.json", encode(st3))
+                app.show(1)
+                app.update_tasks()
+                app.tree.selection_set(r1.name)
+                app.detail()
+                # Rapid double-click on archive must only archive r1, NOT r2
+                app.actions["delete"].invoke()
+                app.actions["delete"].invoke()
+                self.assertFalse(r1.exists())
+                self.assertTrue(r2.exists())
+                self.assertEqual(app.tree.selection(), ())
+                # Periodic tick must not re-select automatically while skip_auto_select is set
+                app.update_tasks(select_default=not app.skip_auto_select)
+                self.assertEqual(app.tree.selection(), ())
+                # Clicking pause on dead running task r3 pauses it immediately
+                app.tree.selection_set(r3.name)
+                app.detail()
+                app.actions["pause"].invoke()
+                self.assertEqual(load(r3 / "STATE.json")["status"], "paused")
+            finally:
+                app.quit()

@@ -127,13 +127,15 @@ def tracked_scope(root, tests=False):
     return scope(root, [n for n in names if n not in reference], reference, tests)
 
 
-def _local_imports(path, by_module):
+def _local_imports(path, by_module, name=None):
     if not path.is_file() or path.suffix.lower() != ".py":
         return set()
     try:
         tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=path.name)
     except (OSError, UnicodeError, SyntaxError, ValueError):
         return set()
+    # Package parts of this file (repo-relative), e.g. pkg/core.py -> ["pkg"].
+    package = list(Path(name).with_suffix("").parts[:-1]) if name else []
     found = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -141,14 +143,31 @@ def _local_imports(path, by_module):
                 for cand in (alias.name, alias.name.split(".", 1)[0]):
                     if cand in by_module:
                         found.add(by_module[cand])
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            for cand in (node.module, node.module.split(".", 1)[0]):
-                if cand in by_module:
-                    found.add(by_module[cand])
-            for alias in node.names:
-                sub = f"{node.module}.{alias.name}"
-                if sub in by_module:
-                    found.add(by_module[sub])
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                # Relative imports resolve inside this file's package, never
+                # against an unrelated top-level module of the same name.
+                if len(package) < node.level - 1:
+                    continue
+                base = package[: len(package) - (node.level - 1)]
+                if node.module:
+                    base = base + node.module.split(".")
+                if base and ".".join(base) in by_module:
+                    found.add(by_module[".".join(base)])
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    sub = ".".join(base + [alias.name])
+                    if sub in by_module:
+                        found.add(by_module[sub])
+            elif node.module:
+                for cand in (node.module, node.module.split(".", 1)[0]):
+                    if cand in by_module:
+                        found.add(by_module[cand])
+                for alias in node.names:
+                    sub = f"{node.module}.{alias.name}"
+                    if sub in by_module:
+                        found.add(by_module[sub])
     return found
 
 
@@ -202,6 +221,8 @@ def changed_scope(root, tests=False):
         if n.lower().endswith(".py"):
             dotted = Path(n).with_suffix("").as_posix().replace("/", ".")
             by_module[dotted] = n
+            if n.endswith("/__init__.py"):
+                by_module[dotted.rsplit(".", 1)[0]] = n
             if "/" not in n:
                 by_module[Path(n).stem] = n
     edit_set = set(editable)
@@ -213,7 +234,7 @@ def changed_scope(root, tests=False):
         and (
             t in touched
             or Path(t).stem.casefold() in target_test_stems
-            or bool(_local_imports(root / t, by_module) & edit_set)
+            or bool(_local_imports(root / t, by_module, t) & edit_set)
         )
     ]
     if tests and not matched_tests:
@@ -223,7 +244,7 @@ def changed_scope(root, tests=False):
     seen = set(queue)
     while queue:
         cur = queue.pop()
-        for dep in _local_imports(root / cur, by_module):
+        for dep in _local_imports(root / cur, by_module, cur):
             if dep not in seen:
                 seen.add(dep)
                 queue.append(dep)
@@ -236,6 +257,17 @@ def is_test(name):
     return Path(name).name.casefold().startswith("test") and name.lower().endswith(
         ".py"
     )
+
+
+def normalize_text(text):
+    """Match the readback decode (utf-8-sig + universal newlines).
+
+    A lone CR, CRLF or a leading BOM in a model edit would otherwise change the
+    bytes on the round trip: the stored result reads back differently from the
+    text that was hashed, and review fails with a snapshot error.
+    """
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text[1:] if text.startswith("\ufeff") else text
 
 
 def new_module(root, name):
@@ -492,7 +524,7 @@ def _apply_patches(base_text, hunks):
         or not 1 <= len(hunks) <= 64
     ):
         raise Fault("workspace_response")
-    text = base_text.replace("\r\n", "\n")
+    text = normalize_text(base_text)
     for hunk in hunks:
         if (
             not isinstance(hunk, dict)
@@ -501,8 +533,8 @@ def _apply_patches(base_text, hunks):
             or not isinstance(hunk["replace"], str)
         ):
             raise Fault("workspace_response")
-        needle = check(hunk["search"], max_bytes=BUDGET).replace("\r\n", "\n")
-        repl = check(hunk["replace"], max_bytes=BUDGET).replace("\r\n", "\n")
+        needle = normalize_text(check(hunk["search"], max_bytes=BUDGET))
+        repl = normalize_text(check(hunk["replace"], max_bytes=BUDGET))
         if not needle or text.count(needle) != 1:
             raise Fault("workspace_response")
         text = text.replace(needle, repl, 1)
@@ -536,6 +568,8 @@ def parse(text, editable, current=None):
         or (set(raw_edits) & set(raw_patches))
     ):
         raise Fault("workspace_response")
+    if not isinstance(data["summary"], str):
+        raise Fault("workspace_response")
     summary = check(data["summary"], max_bytes=4096).strip()
     if not summary:
         raise Fault("workspace_response")
@@ -543,9 +577,9 @@ def parse(text, editable, current=None):
     for name, value in raw_edits.items():
         if name not in editable:
             raise Fault("workspace_denied")
-        if not check(value, max_bytes=BUDGET).strip():
+        if not isinstance(value, str) or not check(value, max_bytes=BUDGET).strip():
             raise Fault("workspace_response")
-        resolved[name] = value
+        resolved[name] = normalize_text(value)
     for name, hunks in raw_patches.items():
         if name not in editable:
             raise Fault("workspace_denied")
@@ -691,7 +725,7 @@ def finish(folder, state, ticket, bundle, live, raw, authorized, *, repair=None)
         summary, edits = parse(raw, writable(cfg), current)
         if not authorized():
             raise Fault("changed")
-        proposed = {**current, **{k: v.replace("\r\n", "\n") for k, v in edits.items()}}
+        proposed = {**current, **{k: normalize_text(v) for k, v in edits.items()}}
         if not attempt and proposed == current:
             return summary + "\n\n未提交代码改动。"
         bounded(proposed.items())
@@ -713,14 +747,18 @@ def finish(folder, state, ticket, bundle, live, raw, authorized, *, repair=None)
         )
         if report["ok"]:
             state["workspace_last"] = {"id": key, "digest": sha(encode(report))}
-            counts = re.search(r"RELAY_TESTS_OK (\d+) SKIPPED (\d+)", log)
             validation = "文件范围和适用的语法检查已通过，未运行单测"
             if cfg["tests"]:
-                validation = (
-                    "unittest 已通过"
-                    if not counts
-                    else f"unittest 通过 {counts[1]} 项，跳过 {counts[2]} 项"
-                )
+                if "ran" in report and "skipped" in report:
+                    passed_n = report["ran"] - report["skipped"]
+                    validation = f"unittest 通过 {passed_n} 项，跳过 {report['skipped']} 项"
+                else:
+                    counts = re.search(r"RELAY_TESTS_OK (\d+) SKIPPED (\d+)", log)
+                    validation = (
+                        "unittest 已通过"
+                        if not counts
+                        else f"unittest 通过 {counts[1]} 项，跳过 {counts[2]} 项"
+                    )
             prefix = f"自动修复 {attempt} 轮，" if attempt else ""
             return (
                 summary

@@ -13,6 +13,7 @@ from ui import (
     AMBER,
     BG,
     BLUE,
+    FAULT_MESSAGES,
     INK,
     MUTED,
     TEAL,
@@ -30,29 +31,8 @@ from ui import (
 )
 
 ERRORS = {
-    "workspace_changes": "未发现可导入的 Git 源码变更，请改用「导入 Git 清单」或手动选择。",
-    "workspace_new": "仅可预留项目根目录下的新 Python 模块名，例如 pricing.py，不能是测试或启动脚本。",
-    "workspace_subset": "所选组合未通过复测，未写入。请在副本目录查看 selection.txt。",
-    "workspace_ack": "Gemini 未确认收到完整分段，已暂停。",
-    "workspace_session": "接手会话发生变化，已暂停。",
-    "repair_limit": "自动修复已达上限，测试仍未通过",
-    "repair_unchanged": "修复未产生新改动，已暂停",
-    "workspace_tests_reduced": "复测执行的用例减少，已暂停",
-    "workspace_conflict": "项目文件有其他改动，请比较原件和副本。",
+    **FAULT_MESSAGES,
     "workspace_scope": f"至少添加一个可修改的文件，文件总数不能超过 {ws.LIMIT}。",
-    "workspace_asset": "PNG 或 ICO 文件头无效。",
-    "workspace_git": "无法读取 Git 跟踪清单，请确认所选目录属于 Git 仓库。",
-    "workspace_readonly": "图片、图标、LICENSE 和 .gitignore 只能设为只读。",
-    "workspace_tests": "test*.py 只能设为只读。运行单测须添加只读测试文件。",
-    "workspace_validation": "改动未通过语法检查",
-    "workspace_test_failed": "单元测试未通过，详见工作环境",
-    "workspace_response": "接手方未返回有效的代码改动",
-    "workspace_denied": "改动超出授权范围，已拒绝",
-    "sandbox_unavailable": "无法启动 Windows 测试容器",
-    "sandbox_profile": "无法创建 Windows 测试容器，已暂停",
-    "sandbox_cleanup": "Windows 测试容器清理失败，已暂停",
-    "test_timeout": "单测超时，已停止",
-    "path": "请先选择项目目录，文件必须位于该目录中。",
     "size": "项目文件或总请求超过上限，请缩小共享范围。",
     "changed": "会话或接力记录已变化，请重新打开。",
     "busy": "正在接力，请稍后再试。",
@@ -61,6 +41,7 @@ ERRORS = {
     "sensitive": "发现疑似敏感内容，已阻止共享。",
     "filename": "不支持该文件类型或路径。",
     "snapshot": "接力副本校验失败。",
+    "context": "上下文过长，请缩小范围或缩短备注",
 }
 
 
@@ -195,7 +176,7 @@ class WorkspaceWindow:
         if not self.root:
             return
         try:
-            cfg = ws.tracked_scope(self.root)
+            cfg = ws.tracked_scope(self.root, self.tests.get())
             ws.snapshot(cfg)
             self.files = {
                 name: mode for mode in ("editable", "reference") for name in cfg[mode]
@@ -485,10 +466,11 @@ class WorkspaceWindow:
                 if not w.winfo_exists():
                     return
                 if isinstance(result, Exception):
-                    action.config(state="normal", text="合入所选")
-                    drop.config(state="normal")
-                    w.protocol("WM_DELETE_WINDOW", close)
+                    # The reviewed diff/selection may now be stale (conflict,
+                    # changed token, failed subset). Reload the parent state and
+                    # close this dialog so a retry compares against fresh data.
                     self.error(result)
+                    refresh_result("本次合入未完成，已重新读取项目状态。")
                     return
                 refresh_result(
                     f"已合入 {result} 个文件，剩余 {len(paths) - result} 个待审阅。"

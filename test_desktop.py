@@ -142,7 +142,7 @@ class Desktop(unittest.TestCase):
             p,
             '{"type":"USER_INPUT","source":"USER_EXPLICIT","content":"先前的问题","step_index":1}\n',
         )
-        with patch.object(d, "snapshot", lambda s, i, r: d.gemini_snapshot(i, r)):
+        with patch.object(d, "snapshot", lambda s, i, r, *a: d.gemini_snapshot(i, r)):
             d.enable("gemini", self.ident)
         with p.open("a", encoding="utf8") as fp:
             fp.write(
@@ -192,6 +192,9 @@ class Desktop(unittest.TestCase):
 
     def test_setup_desktop_status_and_unregister(self):
         import json
+        import os
+        import subprocess
+        import sys
 
         import setup_desktop
 
@@ -207,16 +210,51 @@ class Desktop(unittest.TestCase):
                 }
             ),
         )
-        write(lnk, "shortcut-stub")
+        # Foreign/unowned shortcut file must NOT be treated as owned or deleted
+        write(lnk, "foreign-shortcut-stub")
         self.assertEqual(
             setup_desktop.status(cfg, lnk),
-            {"hook_registered": True, "startup_shortcut": True},
+            {"hook_registered": True, "startup_shortcut": False},
         )
-        res = setup_desktop.unregister(cfg, lnk)
-        self.assertEqual(res, {"removed_hook": True, "removed_shortcut": True})
+        res_foreign = setup_desktop.unregister(cfg, lnk)
         self.assertEqual(
-            setup_desktop.status(cfg, lnk),
-            {"hook_registered": False, "startup_shortcut": False},
+            res_foreign, {"removed_hook": True, "removed_shortcut": False}
         )
+        self.assertTrue(lnk.exists())
         remaining = json.loads(cfg.read_text(encoding="utf-8"))
         self.assertEqual(list(remaining.keys()), ["user-lint"])
+        lnk.unlink()
+        if os.name == "nt" and not hasattr(sys, "_relay_test_temp"):
+            ps = str(
+                Path(os.environ.get("SystemRoot", r"C:\Windows"))
+                / "System32/WindowsPowerShell/v1.0/powershell.exe"
+            )
+            script = Path(setup_desktop.__file__).resolve().with_name("desktop.py")
+            pyw = Path(sys.executable).with_name("pythonw.exe")
+            if not pyw.is_file():
+                pyw = Path(sys.executable)
+            subprocess.run(
+                [
+                    ps,
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    """$ErrorActionPreference = 'Stop'
+                    $s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:LNK)
+                    $s.TargetPath = $env:PYW
+                    $s.Arguments = '-B "' + $env:SCR + '" monitor'
+                    $s.Save()""",
+                ],
+                env=dict(os.environ, LNK=str(lnk), PYW=str(pyw), SCR=str(script)),
+                check=True,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            self.assertEqual(
+                setup_desktop.status(cfg, lnk),
+                {"hook_registered": False, "startup_shortcut": True},
+            )
+            res_owned = setup_desktop.unregister(cfg, lnk)
+            self.assertEqual(
+                res_owned, {"removed_hook": False, "removed_shortcut": True}
+            )
+            self.assertFalse(lnk.exists())

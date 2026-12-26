@@ -290,7 +290,7 @@ def recent(source, ident, folder, profile):
     # message outside the 1 MB tail (either for long/extended profiles or when a
     # fresh Stop hook signal is present on disk).
     try:
-        return snapshot(source, ident, folder)
+        return snapshot(source, ident, folder, profile)
     except Fault as exc:
         if source != "gemini" or exc.kind != "empty":
             raise
@@ -436,10 +436,8 @@ def configure(
         if follow is not None:
             state["follow"] = follow is True
             if not state["follow"]:
-                for k in ("cursor", "carry", "hops"):
+                for k in ("cursor", "carry", "hops", "fallback_turns"):
                     state.pop(k, None)
-        if profile != state.get("profile", hc.DEFAULT):
-            state.pop("carry", None)
         state.update(profile=profile, pinned=pinned)
         write(folder / "state.json", encode(state))
 
@@ -466,10 +464,48 @@ def has_followup(messages):
     return bool(latest.strip()) and not hc.generated(latest)
 
 
+def _splice_fallback_turns(state, result):
+    if not (state.get("follow") and state.get("fallback_turns")):
+        return result
+    cur_src, cur_id = active_chat(state)
+    merged = list(result)
+    for item in state["fallback_turns"]:
+        if not isinstance(item, list) or len(item) != 4:
+            continue
+        fb_src, fb_id, fb_q, fb_ans = item
+        if [fb_src, fb_id] != [cur_src, cur_id]:
+            continue
+        for idx, (role, text) in enumerate(merged):
+            if (
+                role == "user"
+                and str(text) == fb_q
+                and (idx + 1 == len(merged) or merged[idx + 1][0] != "assistant")
+            ):
+                merged.insert(idx + 1, ("assistant", fb_ans))
+                break
+    return merged
+
+
+def _record_fallback_turn(state, source, ident):
+    if not (state.get("follow") and state.get("answer")):
+        return
+    pending = state.get("pending_carry") or []
+    question = next(
+        (str(text) for role, text in reversed(pending) if role == "user"), ""
+    )
+    if not question:
+        return
+    turns = list(state.get("fallback_turns", []))
+    entry = [source, ident, question, state["answer"]]
+    if not turns or turns[-1] != entry:
+        turns.append(entry)
+    state["fallback_turns"] = turns[-4:]
+
+
 def history(state, messages):
     messages = hc.without_project(messages)
     if not (state.get("follow") and state.get("cursor")):
-        return messages
+        return _splice_fallback_turns(state, messages)
     # Gemini can clip both the generated prompt and its answer in the local log.
     # Only use a full reply from the matching receipt for that initial exchange.
     result = list(state.get("carry", []))
@@ -494,7 +530,7 @@ def history(state, messages):
                 text = full
         initial = False
         result.append((role, text))
-    return result
+    return _splice_fallback_turns(state, result)
 
 
 def preview(
@@ -519,8 +555,6 @@ def preview(
         folder = path_for(source, ident)
     else:
         state.pop("cursor", None)
-    if profile != state.get("profile", hc.DEFAULT):
-        state.pop("carry", None)
     turn, _, messages = snapshot(source, ident, folder, profile)
     messages = attachments.materialize(
         messages,
@@ -580,7 +614,9 @@ def recover(folder, state):
         elif valid and receipt.get("status") == "paused":
             if receipt.get("reason") == "fallback_complete":
                 state["answer"] = check(receipt["answer"])
+                _record_fallback_turn(state, source, ident)
             for field in (
+                "workspace_last",
                 "workspace_attempt",
                 "workspace_history",
                 "workspace_repairs",
@@ -605,6 +641,7 @@ def advance(state):
         return
     if "pending_carry" in state:
         state["carry"] = state.pop("pending_carry")
+    state.pop("fallback_turns", None)
     state["hops"] = state.get("hops", 0) + 1
     state["cursor"] = [state["target"], state["target_id"]]
     if state["hops"] >= MAX_HOPS:
@@ -646,6 +683,7 @@ def continuation_prompt(folder, turn, messages, profile=hc.DEFAULT, pinned=""):
 def save_receipt(receipt, state):
     local_only = {
         "fallback",
+        "fallback_turns",
         "pinned",
         "notes",
         "carry",
@@ -752,16 +790,21 @@ def process(folder, engines=None, inspect=None, simulation=False):
                 if state.get("memory")
                 else ""
             )
-            bundle, live = workspace.prepare(
-                folder,
-                state,
-                history(state, current_messages),
-                profile,
-                pinned,
-                current,
-                turn,
-                notes,
-            )
+            try:
+                bundle, live = workspace.prepare(
+                    folder,
+                    state,
+                    history(state, current_messages),
+                    profile,
+                    pinned,
+                    current,
+                    turn,
+                    notes,
+                )
+            except Fault as exc:
+                state.update(status="paused", reason=exc.kind)
+                write(folder / "state.json", encode(state))
+                raise
             prompt = bundle.prompt
             parts = None
             if (
@@ -865,6 +908,7 @@ def process(folder, engines=None, inspect=None, simulation=False):
                         reason="fallback_complete",
                         answer=check(result),
                     )
+                    _record_fallback_turn(state, source, ident)
                 else:
                     state.update(status="done", target_id=new_id, answer=check(result))
             except Exception as exc:

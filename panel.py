@@ -27,6 +27,7 @@ from relay import (
     load,
     move_run,
     parse_step_line,
+    pause_run,
     read_input,
     read_snapshot,
     validate,
@@ -37,6 +38,7 @@ from tray import Tray
 from ui import (
     BG,
     BLUE,
+    FAULT_MESSAGES,
     INK,
     LINE,
     MUTED,
@@ -74,45 +76,14 @@ LABELS = dict(
     paused="已暂停",
     done="已完成",
 )
-WHY = dict(
-    unchanged="两个版本的文字内容相同",
-    most_available="按剩余额度选择",
-    low="触及额度预警线",
-    quota="订阅额度耗尽",
-    unknown_quota="无法确认可用额度，请刷新后再继续",
-    transient="服务暂时不可用",
-    wait_limit="已达到等待上限",
-    limits="预警线或换手次数超出范围",
-    task="请检查任务配置",
-    test="请检查验收条件",
-    probe_failed="额度查询失败",
-    probe_exit="查询意外退出",
-    auth="需登录对应 CLI",
-    sensitive="疑似含敏感信息",
-    format="模型返回格式不符",
-    validation="未通过验收",
-    manual="用户暂停",
-    timeout="调用超时",
-    approval="需要审批",
-    billing="需核对计费",
-    interrupted="上次意外退出",
-    missing_gemini="未找到 agy",
-    missing_codex="未找到 Codex",
-    size="文本超过大小上限",
-    filename="文件名或类型不支持",
-    link="不接受链接文件",
-    duplicate="文件名冲突",
-    snapshot="检查点校验失败",
-    changed="任务记录已变化",
-    unexpected_write="隔离目录出现意外写入",
-    cooldown="双方等待额度恢复",
-    handoff_limit="已达到换手上限",
-    steps="需提供 1 至 32 步",
-    goal="请填写任务目标",
-    busy="任务正在后台运行，请先暂停",
-    active="仅可归档已完成或已暂停的任务",
-    id="无效的任务编号",
-)
+WHY = {
+    **FAULT_MESSAGES,
+    "link": "不接受链接文件",
+    "snapshot": "检查点校验失败",
+    "changed": "任务记录已变化",
+    "busy": "任务正在后台运行，请先暂停",
+    "id": "无效的任务编号",
+}
 
 
 def open_folder(path):
@@ -181,6 +152,7 @@ class Panel:
         self.refreshing = set()
         self.next_refresh = 0
         self.page = 0
+        self.skip_auto_select = False
         self.settings = HOME / "panel.json"
         try:
             settings = load(self.settings)
@@ -301,7 +273,7 @@ class Panel:
         self.chosen = label(line, "可选  ·  UTF-8 文本或代码", 13, MUTED)
         right(button(line, "项目资料", lambda: ProjectWindow(self)), 8)
         right(button(line, "＋  添加文件", self.pick), 8)
-        self.clear_btn = right(button(line, "清空", self.clear), 6)
+        self.clear_btn = right(button(line, "清空", self.clear_files), 6)
         self.clear_btn.config(state="disabled")
         right(self.chosen)
         self.goal = entry(main)
@@ -425,16 +397,22 @@ class Panel:
         self.extra.config(text="兜底已开启" if config else "第三方兜底")
         self.consent.set(False)
 
+    def clear_files(self):
+        # Changing only the attached files must not silently reset unrelated
+        # choices such as fallback consent, effort or the Gemini model.
+        self.files = {}
+        self.chosen.config(text="可选  ·  UTF-8 文本或代码")
+        self.consent.set(False)
+        self.clear_btn.config(state="disabled")
+        self.filename.configure(values=output_names({}))
+
     def clear(self):
         self.set_fallback(None)
         self.effort.current(0)
         self.gemini_model.set("默认")
         self.filename.configure(values=output_names({}))
         self.filename.set("result.md")
-        self.files = {}
-        self.chosen.config(text="可选  ·  UTF-8 文本或代码")
-        self.consent.set(False)
-        self.clear_btn.config(state="disabled")
+        self.clear_files()
 
     def pick(self):
         paths = filedialog.askopenfilenames(title="仅选择允许交给双方的 UTF-8 文本")
@@ -452,7 +430,7 @@ class Panel:
 
     def set_files(self, items):
         if not items:
-            return self.clear()
+            return self.clear_files()
         self.files = items
         self.filename.configure(values=output_names(items))
         if self.filename.get() in ("", "result.md"):
@@ -575,7 +553,9 @@ class Panel:
             if mode == "preview":
                 self.preview(root, s)
             if mode == "pause" and s["status"] != "done":
-                write(root / "pause", "pause")
+                pause_run(root)
+                self.update_tasks()
+                return
             if mode == "resume" and s["status"] != "done":
                 if (root / "service").is_dir():
                     try:
@@ -591,7 +571,9 @@ class Panel:
             if mode == "delete":
                 move_run(run, restore=archived)
                 self.tasks.pop(root.name, None)
-                self.update_tasks()
+                self.skip_auto_select = True
+                self.tree.selection_remove(*self.tree.selection())
+                self.update_tasks(select_default=False)
                 return
             if mode == "folder":
                 open_folder(root)
@@ -635,16 +617,27 @@ class Panel:
     def start(self, spec, *, fallback=None):
         try:
             root = create(spec, fallback=fallback)
-            self.set_fallback(None)
-            launch(root)
-            self.consent.set(False)
-            self.filter.current(0)
-            self.query.set("")
-            self.show(1)
-            self.tree.selection_set(root.name)
-            self.tree.see(root.name)
         except Exception as ex:
             self.warn(ex)
+            return
+        # Show the created task first: if launching the worker fails, the task
+        # still exists and can be retried with "继续 / 恢复" instead of being
+        # left as an invisible orphan (and a second submit creating a copy).
+        self.set_fallback(None)
+        self.consent.set(False)
+        self.filter.current(0)
+        self.query.set("")
+        self.show(1)
+        self.tree.selection_set(root.name)
+        self.tree.see(root.name)
+        try:
+            launch(root)
+        except Exception as ex:
+            messagebox.showwarning(
+                "AI Relay",
+                "任务已保存，但后台启动失败：" + str(ex)[:160]
+                + "\n\n请在任务列表中选择该任务并点击「继续 / 恢复」重试。",
+            )
 
     def notify(self, message):
         if self.notices.get():
@@ -709,7 +702,9 @@ class Panel:
         self.side.refresh.config(state="normal", text="刷新额度")
         self.next_refresh = time.monotonic() + 300
 
-    def update_tasks(self):
+    def update_tasks(self, select_default=True):
+        if select_default:
+            self.skip_auto_select = False
         current = {}
         base = HOME / "runs"
         if self.filter.current() == 4:
@@ -732,9 +727,9 @@ class Panel:
             except (OSError, ValueError, AttributeError, TypeError):
                 continue
         self.states = current
-        self.render_tasks()
+        self.render_tasks(select_default=select_default)
 
-    def render_tasks(self):
+    def render_tasks(self, select_default=True):
         self.actions["delete"].config(
             text="还原" if self.filter.current() == 4 else "归档"
         )
@@ -769,13 +764,19 @@ class Panel:
         if tuple(visible) != self.tree.get_children():
             self.tree.set_children("", *visible)
         selection = self.tree.selection()
-        if visible and (not selection or selection[0] not in visible):
+        if (
+            select_default
+            and visible
+            and (not selection or selection[0] not in visible)
+        ):
             self.tree.selection_set(visible[0])
         self.summary.config(text=f"{count} 进行中   /   共 {len(self.states)} 项")
         self.detail()
 
     def detail(self):
         sel = self.tree.selection()
+        if sel:
+            self.skip_auto_select = False
         if not sel or sel[0] not in self.states:
             self.signature = None
             self.info.config(
@@ -835,7 +836,7 @@ class Panel:
             callback, value = self.q.get_nowait()
             callback(value)
         if self.page == 1:
-            self.update_tasks()
+            self.update_tasks(select_default=not self.skip_auto_select)
         if (
             self.auto.get()
             and time.monotonic() >= self.next_refresh

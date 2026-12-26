@@ -378,17 +378,26 @@ def _matches_model(entry: Dict[str, Any], target_model: str) -> bool:
     """Conservatively check whether a usage entry applies to target_model."""
     norm_target = _normalize_token(target_model)
 
+    # Explicit per-model selectors are authoritative: a mismatching model must
+    # not fall through and match through a broad model_group such as
+    # "Gemini Models" (that would report another model's quota as ours).
+    explicit = False
     if "model" in entry and entry["model"] is not None:
-        if isinstance(entry["model"], str):
-            if _normalize_token(entry["model"]) == norm_target:
-                return True
+        value = entry["model"]
+        if not isinstance(value, str) or _normalize_token(value) != norm_target:
+            return False
+        explicit = True
 
     if "models" in entry and entry["models"] is not None:
-        if isinstance(entry["models"], list):
-            for item in entry["models"]:
-                if isinstance(item, str) and _normalize_token(item) == norm_target:
-                    return True
+        value = entry["models"]
+        if not isinstance(value, list) or not any(
+            isinstance(item, str) and _normalize_token(item) == norm_target
+            for item in value
+        ):
+            return False
+        explicit = True
 
+    grouped = False
     for key in ("model_group", "modelGroup", "family", "group", "pool"):
         if key in entry and entry[key] is not None:
             if not isinstance(entry[key], str):
@@ -396,6 +405,7 @@ def _matches_model(entry: Dict[str, Any], target_model: str) -> bool:
             norm_group = _normalize_token(entry[key])
             if not norm_group:
                 continue
+            grouped = True
             if norm_group == norm_target:
                 return True
             if norm_group in _BROAD_GEMINI_GROUPS and _is_known_gemini_model(
@@ -406,12 +416,12 @@ def _matches_model(entry: Dict[str, Any], target_model: str) -> bool:
                 return True
             if norm_group == "claude" and norm_target.startswith("claude"):
                 return True
-            # Specific Gemini sub-bucket aliases (e.g., "neon" <-> "gemini-4-neon")
-            if norm_group in (
-                "neon",
-                "carbon",
-                "hydrogen",
-            ) and norm_target == "gemini-4-{}".format(norm_group):
+            # Specific Gemini sub-bucket aliases (e.g., "neon" <-> "gemini-4-neon",
+            # including tiered names such as the default "gemini-4-neon-high").
+            if norm_group in ("neon", "carbon", "hydrogen") and (
+                norm_target == "gemini-4-{}".format(norm_group)
+                or norm_target.startswith("gemini-4-{}-".format(norm_group))
+            ):
                 return True
             if norm_target in (
                 "neon",
@@ -420,7 +430,11 @@ def _matches_model(entry: Dict[str, Any], target_model: str) -> bool:
             ) and norm_group == "gemini-4-{}".format(norm_target):
                 return True
 
-    return False
+    # When both an explicit model and a group are present, both must agree.
+    # A group selector that exists but did not match must not be bypassed.
+    if grouped:
+        return False
+    return explicit
 
 
 def _extract_remaining(
@@ -575,6 +589,10 @@ def _parse_single_window(
             rem_count is not None and rem_count == 0
         ):
             status = "exhausted"
+    if status == "exhausted":
+        # An explicit exhausted status is authoritative even if the payload
+        # carries a contradictory nonzero remainder.
+        rem_frac = 0.0
 
     # If the sample predates a reset time that has already passed, mark unknown.
     if resets_at is not None and fetched_at < resets_at <= float(now):

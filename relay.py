@@ -9,6 +9,7 @@ import re
 import stat
 import sys
 import time
+import traceback
 import uuid
 from pathlib import Path
 
@@ -126,11 +127,18 @@ def load(p):
 
 def write(path, data):
     tmp = path.with_name("." + uuid.uuid4().hex + ".tmp")
-    with open(tmp, "x", encoding="utf-8", newline="\n") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "x", encoding="utf-8", newline="\n") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 @contextlib.contextmanager
@@ -265,6 +273,10 @@ def create(t, base=None, *, fallback=None):
     return root
 
 
+def _reject_json_constant(value):
+    raise ValueError("non-standard JSON constant: " + value)
+
+
 def accept(step, content, max_bytes=DEFAULT_MAX_BYTES):
     check(content, max_bytes=max_bytes)
     if len(content.strip()) < max(1, step.get("min_chars", 1)):
@@ -281,7 +293,7 @@ def accept(step, content, max_bytes=DEFAULT_MAX_BYTES):
     try:
         suffix = Path(step["file"]).suffix.lower()
         if suffix == ".json":
-            json.loads(content)
+            json.loads(content, parse_constant=_reject_json_constant)
         if suffix == ".py":
             ast.parse(content)
     except (ValueError, SyntaxError):
@@ -349,9 +361,13 @@ def health(windows, now):
     good = []
     unknown = False
     for w in windows:
+        status = w.get("status")
         rem = w.get("remaining_fraction")
+        if status == "exhausted":
+            # Explicit exhaustion wins over a contradictory numeric remainder.
+            rem = 0
         if (
-            w.get("status") not in ("ok", "exhausted")
+            status not in ("ok", "exhausted")
             or type(rem) not in (float, int)
             or not 0 <= rem <= 1
             or not 0 <= now - w.get("fetched_at", 0) <= 120
@@ -359,13 +375,11 @@ def health(windows, now):
         ):
             unknown = True
             continue
-        good.append(w)
+        good.append((rem, w.get("resets_at") or 0))
     if not good:
         return None, 0
-    low = min(x["remaining_fraction"] for x in good)
-    reset = max(
-        [x.get("resets_at") or 0 for x in good if x["remaining_fraction"] == low] or [0]
-    )
+    low = min(rem for rem, _ in good)
+    reset = max(until for rem, until in good if rem == low)
     if unknown and low > 0:
         return None, 0
     return low, reset
@@ -429,6 +443,69 @@ def move_run(root, restore=False):
                 raise Fault("active")
         source.rename(dest)
     return True
+
+
+def record_worker_error(root, exc):
+    """Write a bounded, secret-scrubbed crash record inside the run directory."""
+    try:
+        root = Path(root)
+        if not root.is_dir() or _is_link(root):
+            return
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        detail = f"[{stamp}] {type(exc).__name__}: {exc}\n{traceback.format_exc()}"
+        scrubbed = SECRET.sub("[REDACTED]", detail)
+        entry = scrubbed.encode("utf-8", "replace")[:8192].decode("utf-8", "ignore")
+        log_path = root / "worker-error.log"
+        prior = ""
+        if log_path.is_file() and not _is_link(log_path):
+            prior = log_path.read_text(encoding="utf-8", errors="replace")
+        combined = (prior + "\n" + entry).lstrip("\n")
+        bounded_log = combined.encode("utf-8")[-16384:].decode("utf-8", "ignore")
+        write(log_path, bounded_log + ("\n" if not bounded_log.endswith("\n") else ""))
+    except OSError:
+        pass
+
+
+def pause_run(root):
+    """Signal a live worker to pause, or immediately pause an idle/orphaned run."""
+    root = Path(root)
+    if not (root / "STATE.json").exists():
+        raise Fault("id")
+    try:
+        with contextlib.ExitStack() as stack:
+            if (root / "service").is_dir():
+                stack.enter_context(exclusive(root / "service"))
+            stack.enter_context(exclusive(root))
+            try:
+                s = load(root / "STATE.json")
+                if not isinstance(s, dict):
+                    raise ValueError("invalid state")
+            except Exception as exc:
+                record_worker_error(root, exc)
+                (root / "pause").unlink(missing_ok=True)
+                return "paused"
+            if s.get("status") not in ("done", "paused"):
+                if s.get("status") == "running":
+                    s["epoch"] = s.get("epoch", 0) + 1
+                s.update(status="paused", reason="manual")
+                s.setdefault("events", []).append(
+                    dict(
+                        at=int(time.time()),
+                        status="paused",
+                        step=s.get("step", 0),
+                        engine=s.get("engine", "auto"),
+                        epoch=s.get("epoch", 0),
+                        reason="manual",
+                    )
+                )
+                write(root / "STATE.json", encode(s))
+            (root / "pause").unlink(missing_ok=True)
+            return "paused"
+    except Fault as exc:
+        if exc.kind != "busy":
+            raise
+        write(root / "pause", "pause")
+        return "signaled"
 
 
 def delete_run(root):
@@ -546,7 +623,51 @@ class Relay:
 
     def run(self, resume=False):
         with exclusive(self.root):
-            self.s = load(self.root / "STATE.json")
+            try:
+                self.s = load(self.root / "STATE.json")
+                if not isinstance(self.s, dict) or any(
+                    k not in self.s
+                    for k in (
+                        "status",
+                        "step",
+                        "epoch",
+                        "engine",
+                        "switches",
+                        "accepted",
+                        "cooldown",
+                        "probes",
+                        "events",
+                    )
+                ):
+                    raise ValueError("corrupt state schema")
+            except Exception as e:
+                record_worker_error(self.root, e)
+                state_path = self.root / "STATE.json"
+                if state_path.is_file() and not _is_link(state_path):
+                    qdir = self.root / "quarantine"
+                    qdir.mkdir(exist_ok=True)
+                    raw_backup = qdir / f"STATE-corrupt-{uuid.uuid4().hex[:8]}.raw"
+                    try:
+                        raw_backup.write_bytes(state_path.read_bytes()[:524288])
+                    except OSError:
+                        pass
+                self.s = dict(
+                    task="",
+                    engine="auto",
+                    epoch=0,
+                    step=0,
+                    switches=0,
+                    status="paused",
+                    accepted=[],
+                    cooldown={},
+                    probes={},
+                    retries=0,
+                    wake=0,
+                    reason="corrupt_state",
+                    waits=0,
+                    events=[],
+                )
+                return self.save("paused", "corrupt_state")
             s = self.s
             if s["status"] == "done":
                 return s
@@ -681,9 +802,25 @@ class Relay:
                     continue
                 if left == 0 and alt == 0:
                     if s.get("fallback"):
-                        with self.isolated() as cwd:
-                            if both_empty(self.engines, cwd, self.clock):
-                                who = "fallback"
+                        try:
+                            with self.isolated() as cwd:
+                                confirmed = both_empty(
+                                    self.engines, cwd, self.clock
+                                )
+                        except Fault as e:
+                            if e.kind not in (
+                                "probe_failed",
+                                "probe_exit",
+                                "unknown",
+                                "transient",
+                                "timeout",
+                                "missing_gemini",
+                                "missing_codex",
+                            ):
+                                raise
+                            confirmed = False
+                        if confirmed:
+                            who = "fallback"
                     if who != "fallback":
                         if s["waits"] >= 8:
                             raise Fault("wait_limit")

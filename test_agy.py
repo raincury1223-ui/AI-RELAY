@@ -327,6 +327,50 @@ class TestParseUsage(unittest.TestCase):
             agy_adapter.parse_usage("not-a-dict", "gemini-4-neon", self.now), []
         )  # type: ignore[arg-type]
 
+    def test_default_model_alias_explicit_model_and_exhausted(self):
+        alias = {
+            "quotas": [
+                {
+                    "model_group": "neon",
+                    "window": "5h",
+                    "remaining_fraction": 0.5,
+                    "resets_at": self.reset_5h_iso,
+                }
+            ]
+        }
+        windows = agy_adapter.parse_usage(alias, "gemini-4-neon-high", self.now)
+        self.assertEqual([w["remaining_fraction"] for w in windows], [0.5])
+
+        mismatch = {
+            "quotas": [
+                {
+                    "model": "gemini-4-hydrogen",
+                    "model_group": "Gemini Models",
+                    "window": "5h",
+                    "remaining_fraction": 0.0,
+                    "resets_at": self.reset_5h_iso,
+                }
+            ]
+        }
+        self.assertEqual(
+            agy_adapter.parse_usage(mismatch, "gemini-4-neon-high", self.now), []
+        )
+
+        exhausted = {
+            "quotas": [
+                {
+                    "model_group": "gemini",
+                    "window": "5h",
+                    "remaining_fraction": 0.25,
+                    "status": "exhausted",
+                    "resets_at": self.reset_5h_iso,
+                }
+            ]
+        }
+        windows = agy_adapter.parse_usage(exhausted, "gemini-4-neon-high", self.now)
+        self.assertEqual(windows[0]["status"], "exhausted")
+        self.assertEqual(windows[0]["remaining_fraction"], 0.0)
+
 
 class TestParseResult(unittest.TestCase):
     def test_valid_success_payloads(self):

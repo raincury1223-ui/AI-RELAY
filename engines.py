@@ -266,7 +266,7 @@ def codex_step(
             raise Fault("approval")
         if item.get("type") == "agent_message" and typ == "item.completed":
             answer = item.get("text")
-    if code or not answer:
+    if code or not answer or not complete or errors:
         e = " ".join(errors) + " " + err[-1800:]
         if re.search(
             r"usageLimitExceeded|hit your usage limit|reached your usage limit", e, re.I
@@ -276,9 +276,11 @@ def codex_step(
             raise Fault("auth")
         if re.search(r"\b(429|503|502|504)\b", e):
             raise Fault("transient")
+        if not complete or errors:
+            raise Fault("incomplete")
         raise Fault("codex_failed")
     if conversation:
-        if not complete or not thread_id:
+        if not thread_id:
             raise Fault("incomplete")
         return thread_id, answer
     return answer

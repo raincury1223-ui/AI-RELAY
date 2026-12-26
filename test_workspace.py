@@ -128,6 +128,8 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaisesRegex(Fault, "sensitive"):
             self.go()
         self.assertFalse(self.prompts)
+        state = load(self.folder / "state.json")
+        self.assertEqual((state["status"], state["reason"]), ("paused", "sensitive"))
 
     def test_self_hosting_filter(self):
         for path in [
@@ -785,6 +787,26 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn("x = 2", ws.review(self.folder, recovered)[2])
         self.assertEqual(len(self.prompts), 1)
 
+    def test_paused_receipt_recovers_completed_workspace_draft(self):
+        from relay import sha
+
+        state = self.go()
+        paused = dict(state, status="paused", reason="fallback_complete")
+        for k in ("cursor", "hops"):
+            paused.pop(k, None)
+        ticket = sha("codex" + self.ident + state["turn"])
+        write(self.folder / (ticket + ".json"), encode(paused))
+        sending = dict(state, status="sending")
+        for k in ("cursor", "workspace_last", "answer", "hops"):
+            sending.pop(k, None)
+        write(self.folder / "state.json", encode(sending))
+        recovered = d.process(self.folder, self.model)
+        self.assertEqual(recovered["status"], "paused")
+        self.assertEqual(recovered["reason"], "fallback_complete")
+        self.assertEqual(recovered["workspace_last"], state["workspace_last"])
+        self.assertIn("x = 2", ws.review(self.folder, recovered)[2])
+        self.assertEqual(len(self.prompts), 1)
+
     @unittest.skipUnless(
         os.name == "nt" and not hasattr(sys, "_relay_test_temp"),
         "requires a host AppContainer launcher",
@@ -966,3 +988,107 @@ class Boundary(unittest.TestCase):
         self.assertIn("test_core.py", cfg["reference"])
         self.assertNotIn("unrelated.py", cfg["editable"] + cfg["reference"])
         self.assertNotIn("test_unrelated.py", cfg["reference"])
+
+    def test_lone_cr_and_bom_edits_remain_reviewable(self):
+        cases = ["x = 2\ry = 3\n", "x = 2\r\ry = 3\n", "\ufeffx = 2\n"]
+        for i, payload in enumerate(cases):
+            self.model.left = (
+                {"codex": 0, "gemini": 0.5}
+                if i % 2 == 0
+                else {"codex": 0.5, "gemini": 0}
+            )
+            self.edits = {"lib/value.py": payload}
+            state = self.go()
+            expected = ws.normalize_text(payload)
+            live, proposed, _ = ws.review(self.folder, state)
+            self.assertEqual(proposed["lib/value.py"], expected)
+
+    def test_bad_edit_types_are_protocol_errors_not_secrets(self):
+        for result in (
+            encode({"summary": "ok", "edits": {"lib/value.py": ["x"]}}),
+            encode({"summary": 5, "edits": {"lib/value.py": "x"}}),
+        ):
+            with self.assertRaisesRegex(Fault, "workspace_response"):
+                ws.parse(result, ["lib/value.py"])
+
+    def test_changed_scope_resolves_relative_package_imports(self):
+        import shutil
+        import subprocess
+
+        git = shutil.which("git")
+        if not git:
+            self.skipTest("No git")
+        repo = self.base / "git-package"
+        (repo / "pkg").mkdir(parents=True)
+        write(repo / "pkg/__init__.py", "PACKAGE = True\n")
+        write(repo / "pkg/helper.py", "VALUE = 5\n")
+        write(
+            repo / "pkg/core.py",
+            "from .helper import VALUE\n\ndef run(v):\n    return v + VALUE\n",
+        )
+        write(repo / "helper.py", "WRONG = 99\n")
+        write(repo / "unrelated.py", "UNRELATED = True\n")
+        write(
+            repo / "test_core.py",
+            "import unittest\nfrom pkg.core import run\nclass T(unittest.TestCase):\n"
+            "    def test_ok(self):\n        self.assertEqual(run(2), 7)\n",
+        )
+        for cmd in (
+            ["init"],
+            ["config", "user.email", "test@example.com"],
+            ["config", "user.name", "Tester"],
+            ["add", "."],
+            ["commit", "-m", "init"],
+        ):
+            subprocess.run([git, *cmd], cwd=repo, check=True, capture_output=True)
+        write(
+            repo / "pkg/core.py",
+            "from .helper import VALUE\n\ndef run(v):\n    return v + VALUE + 1\n",
+        )
+        cfg = ws.changed_scope(repo, tests=True)
+        self.assertEqual(cfg["editable"], ["pkg/core.py"])
+        self.assertIn("pkg/helper.py", cfg["reference"])
+        self.assertIn("pkg/__init__.py", cfg["reference"])
+        self.assertIn("test_core.py", cfg["reference"])
+        self.assertNotIn("helper.py", cfg["reference"])
+        self.assertNotIn("unrelated.py", cfg["editable"] + cfg["reference"])
+
+    def test_parse_normalizes_lone_cr_and_bom_directly(self):
+        _, edits = ws.parse(
+            encode({"summary": "ok", "edits": {"lib/value.py": "\ufeffa = 1\rb = 2\r\n"}}),
+            ["lib/value.py"],
+        )
+        self.assertEqual(edits["lib/value.py"], "a = 1\nb = 2\n")
+        _, patched = ws.parse(
+            encode(
+                {
+                    "summary": "ok",
+                    "patches": {
+                        "lib/value.py": [{"search": "a = 1\n", "replace": "a = 9\n"}]
+                    },
+                }
+            ),
+            ["lib/value.py"],
+            {"lib/value.py": "\ufeffa = 1\rb = 2\r\n"},
+        )
+        self.assertEqual(patched["lib/value.py"], "a = 9\nb = 2\n")
+
+    @unittest.skipUnless(
+        os.name == "nt" and not hasattr(sys, "_relay_test_temp"),
+        "requires a host AppContainer launcher",
+    )
+    def test_container_rejects_stdout_spoof_and_early_exit(self):
+        project = self.base / "spoof-fixture"
+        project.mkdir()
+        write(
+            project / "spoof.py",
+            'import os\nprint(\'\\nRELAY_SUITE {"ran":5,"skipped":0,"issues":[]}\\nRELAY_TESTS_OK 5 SKIPPED 0\', flush=True)\nos._exit(0)\n',
+        )
+        write(
+            project / "test_spoof.py",
+            "import unittest, spoof\nclass T(unittest.TestCase):\n    def test_fail(self):\n        self.fail('must not pass')\n",
+        )
+        rep = {}
+        ok, _ = ws.run_tests(project, report=rep)
+        self.assertFalse(ok)
+        self.assertEqual(rep, {})

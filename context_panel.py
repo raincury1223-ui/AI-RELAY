@@ -10,6 +10,7 @@ from handoff_context import DEFAULT, MAX_NOTE, PROFILES, validate_options
 from ui import (
     BG,
     BLUE,
+    FAULT_MESSAGES,
     INK,
     MUTED,
     button,
@@ -27,13 +28,13 @@ from ui import (
 from workspace_panel import ERRORS as WORKSPACE_ERRORS
 
 ERRORS = {
+    **FAULT_MESSAGES,
     **WORKSPACE_ERRORS,
     "linked": "该会话已由另一条连续接力管理，请在原会话中调整。",
     "sensitive": "含疑似敏感内容，已阻止接力。",
     "context": "请检查最新请求是否为空、过长或缺少文字。",
     "size": "文本超过当前字节上限。",
     "attachment": "仅有附件且无可读内容，请授权附件或补充文字。",
-    "truncated": "最新请求在本地日志中被截断，请缩短后重新发送。",
     "changed": "会话授权已变化，请关闭窗口并重新选择。",
     "busy": "监听正在处理这条会话，请稍后重试。",
     "inflight": "已有接力在处理中。",

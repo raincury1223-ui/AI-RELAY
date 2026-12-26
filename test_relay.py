@@ -239,6 +239,13 @@ class Tests(unittest.TestCase):
 
         self.assertEqual(health([w(0.8), w(0.03)], 1201)[0], 0.03)
         self.assertIsNone(health([w(0.02)], 1700)[0])
+        explicit = dict(
+            status="exhausted",
+            remaining_fraction=0.8,
+            fetched_at=1200,
+            resets_at=2000,
+        )
+        self.assertEqual(health([explicit], 1201), (0, 2000))
 
     def test_transient(self):
         self.f.outcomes = [Fault("transient")] * 2
@@ -513,6 +520,75 @@ class Tests(unittest.TestCase):
         ):
             with self.assertRaises(Fault):
                 check(bad_code)
+
+    def test_write_cleans_up_tmp_after_failed_replace(self):
+        target = self.base / "write-target.json"
+        with mock.patch("relay.os.replace", side_effect=PermissionError("busy")):
+            with self.assertRaises(PermissionError):
+                write(target, "body")
+        self.assertFalse(target.exists())
+        self.assertEqual(list(self.base.glob(".*.tmp")), [])
+
+    def test_json_accept_rejects_nonstandard_constants(self):
+        step = dict(file="result.json")
+        with self.assertRaises(Fault):
+            accept(step, '{"value": NaN}')
+        accept(step, '{"value": 1}')
+
+    def test_fallback_probe_fault_waits_instead_of_pausing(self):
+        cfg = dict(url="http://127.0.0.1:11434/v1/chat/completions", model="local")
+        self.f.amounts.update(codex=0, gemini=0)
+        root = create(task(), self.base, fallback=cfg)
+        with mock.patch("relay.both_empty", side_effect=Fault("transient")):
+            s = Relay(root, self.f, lambda: self.f.t, lambda _: None).run()
+        self.assertEqual((s["status"], s["reason"]), ("waiting", "cooldown"))
+
+    def test_codex_task_requires_complete_error_free_turn(self):
+        partial = '{"type":"item.completed","item":{"type":"agent_message","text":"PARTIAL"}}\n'
+        for stream in (
+            partial,
+            partial + '{"type":"turn.failed","error":{"message":"boom"}}\n',
+        ):
+            with (
+                mock.patch("engines.binary", return_value="codex"),
+                mock.patch("engines.run", return_value=(0, stream, "")),
+            ):
+                with self.assertRaisesRegex(Fault, "incomplete"):
+                    engines.Engines().run_step("codex", "hi", self.base, 30)
+
+    def test_corrupt_state_quarantined_and_logged_with_secret_redaction(self):
+        from relay import encode, exclusive, pause_run, record_worker_error
+
+        root = create(task(), self.base)
+        write(root / "STATE.json", "{corrupt-json")
+        s = Relay(root, self.f).run()
+        self.assertEqual((s["status"], s["reason"]), ("paused", "corrupt_state"))
+        backups = list((root / "quarantine").glob("STATE-corrupt-*.raw"))
+        self.assertEqual(len(backups), 1)
+        record_worker_error(root, RuntimeError("boom " + fake_bearer()))
+        err_log = (root / "worker-error.log").read_text(encoding="utf-8")
+        self.assertIn("[REDACTED]", err_log)
+        self.assertNotIn(fake_bearer(), err_log)
+
+        # Orphaned running task without active worker lock pauses immediately
+        root2 = create(task(), self.base)
+        (root2 / "service").mkdir(exist_ok=True)
+        st2 = load(root2 / "STATE.json")
+        st2.update(status="running", epoch=2)
+        write(root2 / "STATE.json", encode(st2))
+        self.assertEqual(pause_run(root2), "paused")
+        after = load(root2 / "STATE.json")
+        self.assertEqual(
+            (after["status"], after["reason"], after["epoch"]),
+            ("paused", "manual", 3),
+        )
+        self.assertFalse((root2 / "pause").exists())
+        # Live worker lock falls back to signaling via pause file
+        root3 = create(task(), self.base)
+        (root3 / "service").mkdir(exist_ok=True)
+        with exclusive(root3 / "service"):
+            self.assertEqual(pause_run(root3), "signaled")
+            self.assertTrue((root3 / "pause").is_file())
 
 
 if __name__ == "__main__":

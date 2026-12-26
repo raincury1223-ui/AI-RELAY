@@ -48,6 +48,50 @@ def register(config, shortcut, script):
             raise
 
 
+def is_owned_shortcut(shortcut):
+    if (
+        not shortcut.exists()
+        or shortcut.is_symlink()
+        or not shortcut.is_file()
+        or shortcut.suffix.lower() != ".lnk"
+    ):
+        return False
+    if os.name != "nt":
+        return False
+    try:
+        ps = str(
+            Path(os.environ.get("SystemRoot", r"C:\Windows"))
+            / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        )
+        out = subprocess.check_output(
+            [
+                ps,
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                """$ErrorActionPreference = 'Stop'
+                [Console]::OutputEncoding = [Text.Encoding]::UTF8
+                $link = (New-Object -ComObject WScript.Shell).CreateShortcut($env:RELAY_LINK)
+                @{ target = [string]$link.TargetPath; args = [string]$link.Arguments } | ConvertTo-Json -Compress""",
+            ],
+            env=dict(os.environ, RELAY_LINK=str(shortcut)),
+            encoding="utf-8",
+            timeout=10,
+            stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        ).strip()
+        info = json.loads(out)
+        target_name = Path(info.get("target", "")).name.lower()
+        args = info.get("args", "").lower()
+        return (
+            target_name.startswith("python")
+            and "desktop.py" in args
+            and "monitor" in args
+        )
+    except (subprocess.SubprocessError, OSError, ValueError, TypeError):
+        return False
+
+
 def status(config, shortcut):
     hook_active = False
     if config.exists():
@@ -56,7 +100,10 @@ def status(config, shortcut):
             hook_active = isinstance(hooks, dict) and "ai-relay-desktop" in hooks
         except ValueError:
             hook_active = False
-    return {"hook_registered": hook_active, "startup_shortcut": shortcut.exists()}
+    return {
+        "hook_registered": hook_active,
+        "startup_shortcut": is_owned_shortcut(shortcut),
+    }
 
 
 def unregister(config, shortcut):
@@ -71,7 +118,7 @@ def unregister(config, shortcut):
             write(config, json.dumps(hooks, indent=2, ensure_ascii=False))
             removed_hook = True
     removed_shortcut = False
-    if shortcut.exists():
+    if is_owned_shortcut(shortcut):
         shortcut.unlink()
         removed_shortcut = True
     return {"removed_hook": removed_hook, "removed_shortcut": removed_shortcut}

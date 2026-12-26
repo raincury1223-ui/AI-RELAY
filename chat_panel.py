@@ -13,6 +13,7 @@ from engines import binary, fallback_endpoint
 from handoff_context import DEFAULT, PROFILES
 from relay import Fault, exclusive, load
 from ui import (
+    FAULT_MESSAGES,
     INK,
     MUTED,
     button,
@@ -52,12 +53,15 @@ def resume_command(state):
 
 
 FALLBACK_ERRORS = {
-    "fallback": "双端额度耗尽，使用已授权的第三方接口",
-    "fallback_auth": "请配置与此接口一致的地址和密钥环境变量",
-    "fallback_config": "请填写有效模型和完整接口地址，远程地址仅支持 HTTPS",
-    "fallback_http": "第三方接口返回错误，已停止",
-    "fallback_response": "第三方接口超时或回复不完整，已停止",
-    "fallback_complete": "第三方续答已保存，请查看结果后恢复监听",
+    k: FAULT_MESSAGES[k]
+    for k in (
+        "fallback",
+        "fallback_auth",
+        "fallback_config",
+        "fallback_http",
+        "fallback_response",
+        "fallback_complete",
+    )
 }
 
 
@@ -406,19 +410,16 @@ class Chats:
             reason = warning or state.get("reason")
             if reason and flag:
                 text += "  ·  " + {
+                    **FAULT_MESSAGES,
                     **WORKSPACE_ERRORS,
                     **FALLBACK_ERRORS,
-                    "dispatch_interrupted": "派单中断，请核对目标会话",
                     "handoff_limit": "已达到连续接力上限",
-                    "linked": "接手会话已有独立监听",
-                    "FileNotFoundError": "会话日志暂不可用",
-                    "quota_unconfirmed": "尚未确认额度耗尽",
-                    "target_limit": "接手端暂无可用额度",
                     "sensitive": "含疑似敏感内容",
-                    "attachment": "附件无可用内容，请检查接力上下文或补充文字",
-                    "truncated": "最新请求在本地日志中被截断，请缩短后重新发送",
                     "context": "上下文超限",
                     "auth": "请登录 CLI",
+                    "incomplete": "模型回复不完整",
+                    "timeout": "读取会话超时，请稍后重试",
+                    "input": "授权文件不存在、不可读或超出大小限制",
                 }.get(reason, reason)
             self.status.set(text)
             answer = state.get("answer", "")

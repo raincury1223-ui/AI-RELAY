@@ -262,6 +262,37 @@ class Context(unittest.TestCase):
             ("1", True, [("user", "earlier")]),
         )
 
+    def test_recent_honours_profile_when_tail_is_not_empty(self):
+        p = d.transcript(self.ident)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        rows = [
+            dict(type="USER_INPUT", source="USER_EXPLICIT", content="EARLY-Q", step_index=1),
+            dict(type="PLANNER_RESPONSE", status="DONE", content="EARLY-A"),
+            dict(type="TOOL", content="x" * 1200000),
+            dict(type="USER_INPUT", source="USER_EXPLICIT", content="LATE-Q", step_index=2),
+            dict(type="PLANNER_RESPONSE", status="DONE", content="LATE-A"),
+        ]
+        write(p, "\n".join(json.dumps(r) for r in rows))
+        folder = d.path_for("gemini", self.ident)
+        folder.mkdir(parents=True, exist_ok=True)
+        self.assertEqual(
+            d.recent("gemini", self.ident, folder, "long")[2],
+            [("user", "EARLY-Q"), ("assistant", "EARLY-A"), ("user", "LATE-Q"), ("assistant", "LATE-A")],
+        )
+        self.assertEqual(
+            d.recent("gemini", self.ident, folder, "standard")[2],
+            [("user", "LATE-Q"), ("assistant", "LATE-A")],
+        )
+        seen = []
+
+        def fake_snapshot(source, ident, folder, profile=hc.DEFAULT):
+            seen.append(profile)
+            return ("1", False, [("user", "x")])
+
+        with patch.object(d, "snapshot", side_effect=fake_snapshot):
+            d.recent("codex", self.ident, folder, "extended")
+        self.assertEqual(seen, ["extended"])
+
     def test_stop_hook_recovers_past_1mb_and_tolerates_slow_flush(self):
         import os
 
