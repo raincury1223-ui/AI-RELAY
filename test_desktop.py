@@ -182,6 +182,53 @@ class Desktop(unittest.TestCase):
         self.assertEqual(len(msgs), 2)
         self.assertIn("Arrhenius", d._gemini_preview(p))
 
+    def test_partial_next_turn_never_dispatches_previous_quota_error(self):
+        folder = d.path_for("gemini", self.ident)
+        p = d.transcript(self.ident)
+        p.parent.mkdir(parents=True)
+        d.enable("gemini", self.ident)
+        self.model.left = {"codex": 0.5, "gemini": 0}
+        first = (
+            '{"type":"USER_INPUT","source":"USER_EXPLICIT",'
+            '"content":"old","step_index":1}\n'
+        )
+        partial = '{"type":"USER_INPUT","source":"USER_EXPLICIT","content":"new'
+        error = (
+            '{"source":"MODEL","status":"ERROR",'
+            '"content":"weekly usage limit exceeded"}\n'
+        )
+
+        def poll():
+            return d.process(
+                folder, self.model, inspect=lambda s, i, r: d.gemini_snapshot(i, r)
+            )
+
+        write(p, first + error + partial)
+        self.assertIsNone(poll())
+        self.assertFalse(self.model.calls)
+        write(p, first + error + "null\n")
+        with self.assertRaisesRegex(Fault, "transcript"):
+            poll()
+        self.assertFalse(self.model.calls)
+        write(p, first)
+        d.record_stop(
+            dict(
+                hookEventName="Stop",
+                conversationId=self.ident,
+                lastUserInput="old",
+                terminationReason="ERROR",
+                error="weekly usage limit exceeded",
+            )
+        )
+        self.assertTrue(d.gemini_snapshot(self.ident, folder)[1])
+        write(p, first + partial)
+        self.assertIsNone(poll())
+        self.assertFalse(self.model.calls)
+        write(p, first + partial + '","step_index":2}\n' + error)
+        self.assertEqual(poll()["turn"], "2")
+        self.assertIsNone(poll())
+        self.assertEqual(len(self.model.calls), 1)
+
     def test_malformed_checkpoint_raises_fault(self):
         write(self.folder / "checkpoint.json", "{not valid json")
         with self.assertRaisesRegex(Fault, "checkpoint"):

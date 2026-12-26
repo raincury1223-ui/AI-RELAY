@@ -215,16 +215,19 @@ def gemini_snapshot(ident, folder, profile=hc.DEFAULT, window_mb=None):
         raw = f.read()
     lines = [line for line in raw.splitlines() if line.strip()]
     rows = []
+    partial_tail = False
     for idx, line in enumerate(lines):
         try:
             obj = json.loads(line)
         except ValueError:
             # Tolerate a partially flushed trailing JSONL line during active writes.
             if idx == len(lines) - 1 and rows:
+                partial_tail = True
                 break
             raise Fault("transcript") from None
-        if isinstance(obj, dict):
-            rows.append(obj)
+        if not isinstance(obj, dict):
+            raise Fault("transcript")
+        rows.append(obj)
     if not rows:
         raise Fault("empty")
     messages = []
@@ -256,6 +259,11 @@ def gemini_snapshot(ident, folder, profile=hc.DEFAULT, window_mb=None):
         (hc.INSTRUCTIONS[:45], hc.WORKSPACE_PREFIX)
     ):
         raise Fault("truncated")
+    # Keep completed messages available for preview. An unfinished line can
+    # already belong to a new request, so neither the old error nor its Stop
+    # signal can authorize a handoff until the next complete read.
+    if partial_tail:
+        return last, False, messages
     end = rows[-1]
     failed = (
         end.get("status") == "ERROR"
