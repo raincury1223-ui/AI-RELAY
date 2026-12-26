@@ -479,7 +479,12 @@ def recover(folder, state):
             and receipt.get("answer")
         ):
             check(receipt["answer"])
-            for field in ("workspace_last", "workspace_attempt"):
+            for field in (
+                "workspace_last",
+                "workspace_attempt",
+                "workspace_history",
+                "workspace_repairs",
+            ):
                 if field in receipt:
                     state[field] = receipt[field]
             state.update(
@@ -490,8 +495,14 @@ def recover(folder, state):
             )
             advance(state)
         elif valid and receipt.get("status") == "paused":
-            if "workspace_attempt" in receipt:
-                state["workspace_attempt"] = receipt["workspace_attempt"]
+            for field in (
+                "workspace_attempt",
+                "workspace_history",
+                "workspace_repairs",
+                "target_id",
+            ):
+                if field in receipt:
+                    state[field] = receipt[field]
             state.update(
                 status="paused", reason=receipt.get("reason", "dispatch_interrupted")
             )
@@ -662,6 +673,7 @@ def process(folder, engines=None, inspect=None, simulation=False):
             state.pop("reason", None)
             state.pop("answer", None)
             state.pop("target_id", None)
+            state.pop("workspace_repairs", None)
             state.update(
                 status="sending",
                 target=target,
@@ -688,6 +700,27 @@ def process(folder, engines=None, inspect=None, simulation=False):
                     raise Fault("incomplete")
                 if live is not None:
                     state["target_id"] = new_id
+
+                    def repair(prompt, attempt):
+                        if not authorized():
+                            raise Fault("changed")
+                        remaining, _ = health(engines.probe(target, cwd), time.time())
+                        if remaining is None or remaining <= 0:
+                            raise Fault("target_limit")
+                        if workspace.snapshot(state["workspace"]) != live:
+                            raise Fault("workspace_conflict")
+                        if not authorized():
+                            raise Fault("changed")
+                        state["workspace_repairs"] = attempt
+                        save_receipt(receipt, state)
+                        write(folder / "state.json", encode(state))
+                        session, reply = engines.run_step(
+                            target, prompt, cwd, 240, conversation=True, resume=new_id
+                        )
+                        if session != new_id:
+                            raise Fault("workspace_session")
+                        return reply
+
                     result = workspace.finish(
                         folder,
                         state,
@@ -696,6 +729,7 @@ def process(folder, engines=None, inspect=None, simulation=False):
                         live,
                         result,
                         authorized,
+                        repair=repair,
                     )
                 state.update(status="done", target_id=new_id, answer=check(result))
             except Exception as exc:

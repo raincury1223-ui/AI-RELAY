@@ -315,6 +315,194 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaises(Fault):
             ws.review(self.folder, state)
 
+    def try_repair(
+        self,
+        *,
+        passed=2,
+        retry=None,
+        message="2 != 3",
+        second_count=2,
+        after_test=None,
+        wrong_session=False,
+        enabled=True,
+    ):
+        self.bind(dict(self.scope, tests=True, auto_repair=enabled))
+        sid = str(uuid.uuid4())
+        self.attempts = []
+
+        def step(target, prompt, cwd, timeout, conversation, *, resume=None):
+            self.assertTrue(conversation)
+            self.assertEqual(target, "gemini")
+            self.assertEqual(resume, sid if self.prompts else None)
+            self.prompts.append(prompt)
+            edits = {"lib/value.py": f"x = {len(self.prompts) + 1}\n"}
+            if resume and retry is not None:
+                edits = retry
+            return (str(uuid.uuid4()) if resume and wrong_session else sid), encode(
+                dict(summary="updated", edits=edits)
+            )
+
+        def run(path, *, report):
+            self.attempts.append((path / "lib/value.py").read_text())
+            count = 2 if len(self.attempts) == 1 else second_count
+            report.update(ran=count, skipped=0, issues=[])
+            if after_test:
+                after_test()
+            if len(self.attempts) == passed:
+                return True, f"RELAY_TESTS_OK {count} SKIPPED 0"
+            report["issues"].append(
+                dict(
+                    test="test_value.Example.test_value",
+                    kind="AssertionError",
+                    message=message,
+                    frames=[["test_value.py", 8], ["outside.py", 5]],
+                )
+            )
+            return False, "private stdout"
+
+        self.model.run_step = step
+        with patch.object(ws, "run_tests", side_effect=run):
+            return self.go()
+
+    def test_repair_preserves_history_and_limits_feedback(self):
+        state = self.try_repair()
+        self.assertEqual(state["status"], "done")
+        self.assertEqual(self.attempts, ["x = 2\n", "x = 3\n"])
+        self.assertEqual(state["workspace_repairs"], 1)
+        first, last = state["workspace_history"]
+        self.assertFalse(load(ws.artifact(self.folder, first) / "report.json")["ok"])
+        self.assertEqual(state["workspace_last"]["id"], last)
+        self.assertEqual(ws.review(self.folder, state)[1]["lib/value.py"], "x = 3\n")
+        self.assertEqual(self.file.read_text(), "x = 1\n")
+        for expected in ("test_value.py", "2 != 3", "AssertionError"):
+            self.assertIn(expected, self.prompts[1])
+        for excluded in ("outside.py", "private stdout", str(self.root)):
+            self.assertNotIn(excluded, self.prompts[1])
+        self.assertIsNone(self.go([("user", self.prompts[-1])]))
+        self.assertEqual(len(self.prompts), 2)
+
+    def test_repair_bounded(self):
+        state = self.try_repair(passed=0)
+        self.assertEqual(state["reason"], "repair_limit")
+        self.assertEqual(len(self.attempts), 1 + ws.MAX_REPAIRS)
+        self.assertNotIn("workspace_last", state)
+        self.assertEqual(self.file.read_text(), "x = 1\n")
+
+    def test_repair_success_on_last_attempt(self):
+        state = self.try_repair(passed=3)
+        self.assertEqual(state["status"], "done")
+        self.assertEqual(state["hops"], 1)
+        self.assertEqual(len(state["workspace_history"]), 3)
+        self.assertEqual(ws.review(self.folder, state)[1]["lib/value.py"], "x = 4\n")
+        self.bind(dict(self.scope, tests=True))
+        current = load(self.folder / "state.json")
+        self.assertEqual(current["workspace_last"], state["workspace_last"])
+
+    def test_repair_conflicting_project(self):
+        state = self.try_repair(after_test=lambda: write(self.file, "x = 42\n"))
+        self.assertEqual(state["reason"], "workspace_conflict")
+        self.assertEqual(len(self.prompts), 1)
+        self.assertEqual(self.file.read_text(), "x = 42\n")
+
+    def test_repair_interrupted_does_not_replay(self):
+        original = self.model.probe
+
+        def probe(*args):
+            if self.prompts:
+                raise KeyboardInterrupt
+            return original(*args)
+
+        self.model.probe = probe
+        with self.assertRaises(KeyboardInterrupt):
+            self.try_repair()
+        self.assertEqual(self.go()["reason"], "dispatch_interrupted")
+        self.assertIsNone(self.go())
+        self.assertEqual(len(self.prompts), 1)
+
+    def test_repair_timeout_never_resumes(self):
+        self.bind(dict(self.scope, tests=True, auto_repair=True))
+        with patch.object(ws, "run_tests", side_effect=Fault("test_timeout")):
+            state = self.go()
+        self.assertEqual(state["reason"], "test_timeout")
+        self.assertEqual(len(self.prompts), 1)
+
+    def test_codex_resume_uses_explicit_thread_and_supported_flags(self):
+        import engines
+
+        sid = str(uuid.uuid4())
+        events = "\n".join(
+            [
+                '{"type":"thread.started","thread_id":"' + sid + '"}',
+                '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}',
+                '{"type":"turn.completed"}',
+            ]
+        )
+        with (
+            patch.object(engines, "binary", return_value="codex"),
+            patch.object(engines, "run", return_value=(0, events, "")) as run,
+        ):
+            model = engines.Engines(model="mock")
+            for resume in (None, sid):
+                self.assertEqual(
+                    model.run_step("codex", "hi", self.root, 20, True, resume=resume),
+                    (sid, "ok"),
+                )
+        initial, resumed = [call.args[0] for call in run.call_args_list]
+        for flag in ("--no-subagents", "--no-read-memories"):
+            self.assertIn(flag, initial)
+            self.assertNotIn(flag, resumed)
+        self.assertEqual(resumed[-3:], ["resume", sid, "-"])
+        self.assertIn("read-only", resumed)
+        self.assertNotIn("--ephemeral", resumed)
+
+    def test_repair_opt_in_only(self):
+        with self.assertRaisesRegex(Fault, "workspace_tests"):
+            ws.scope(**dict(self.scope, auto_repair=True))
+        self.assertEqual(
+            self.try_repair(enabled=False)["reason"], "workspace_test_failed"
+        )
+        self.assertEqual(len(self.prompts), 1)
+
+    def test_repair_same_reply(self):
+        self.assertEqual(
+            self.try_repair(retry=self.edits)["reason"], "repair_unchanged"
+        )
+        self.assertEqual(len(self.attempts), 1)
+
+    def test_repair_guard_test_files(self):
+        state = self.try_repair(retry={"test_value.py": "pass"})
+        self.assertEqual(state["reason"], "workspace_denied")
+        self.assertEqual(len(self.attempts), 1)
+
+    def test_repair_session_mismatch(self):
+        self.assertEqual(
+            self.try_repair(wrong_session=True)["reason"], "workspace_session"
+        )
+        self.assertEqual(len(self.attempts), 1)
+
+    def test_repair_requires_coverage(self):
+        self.assertEqual(
+            self.try_repair(second_count=1)["reason"], "workspace_tests_reduced"
+        )
+
+    def test_repair_withholds_secret(self):
+        self.assertEqual(self.try_repair(message=fake_bearer())["reason"], "sensitive")
+        self.assertEqual(len(self.prompts), 1)
+
+    def test_repair_withholds_absolute_path(self):
+        self.assertEqual(self.try_repair(message="open /etc/private")["status"], "done")
+        self.assertNotIn("private", self.prompts[-1])
+
+    def test_repair_revocation(self):
+        state = self.try_repair(after_test=lambda: d.disable("codex", self.ident))
+        self.assertEqual(state["reason"], "changed")
+        self.assertEqual(len(self.prompts), 1)
+
+    def test_repair_rechecks_quota(self):
+        state = self.try_repair(after_test=lambda: self.model.left.update(gemini=0))
+        self.assertEqual(state["reason"], "target_limit")
+        self.assertEqual(len(self.prompts), 1)
+
     def test_bad_python_fails(self):
         self.edits = {"lib/value.py": "x = ("}
         state = self.go()
@@ -401,6 +589,12 @@ class Boundary(unittest.TestCase):
             app.show(2)
             app.chats.display([("codex", self.ident, "test")])
             win = app.chats.workspace_dialog()
+            win.tests.set(True)
+            win.sync_tests()
+            win.repair.set(True)
+            win.tests.set(False)
+            win.sync_tests()
+            self.assertFalse(win.repair.get())
             win.root = str(self.root)
             win.files = {"lib/value.py": "editable", "test_value.py": "reference"}
             win.refresh()

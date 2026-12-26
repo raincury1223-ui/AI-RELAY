@@ -167,7 +167,7 @@ def codex_probe(cwd, action=None):
         return windows
 
 
-def codex_step(prompt, cwd, timeout, conversation=False):
+def codex_step(prompt, cwd, timeout, conversation=False, *, resume=None):
     args = [
         binary("codex"),
         "exec",
@@ -201,6 +201,11 @@ def codex_step(prompt, cwd, timeout, conversation=False):
     ]
     if conversation:
         args.remove("--ephemeral")
+    if resume:
+        # Set these on the initial session. Codex rejects both on resume.
+        args.remove("--no-subagents")
+        args.remove("--no-read-memories")
+        args[-1:] = ["resume", resume, "-"]
     code, out, err = run(args, cwd, prompt.encode(), timeout)
     answer = None
     thread_id = None
@@ -299,7 +304,7 @@ class Engines:
 
     def run_step(self, name, prompt, cwd, timeout, conversation=False, *, resume=None):
         if name == "codex":
-            return codex_step(prompt, cwd, timeout, conversation)
+            return codex_step(prompt, cwd, timeout, conversation, resume=resume)
         from agy_adapter import parse_result
 
         args = agy() + [

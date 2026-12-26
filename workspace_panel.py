@@ -30,7 +30,10 @@ from ui import (
 
 ERRORS = {
     "workspace_ack": "Gemini 未确认收到完整分段，已暂停。",
-    "workspace_session": "Gemini 分段接收会话发生变化，已暂停。",
+    "workspace_session": "接手会话发生变化，已暂停。",
+    "repair_limit": "自动修复已达上限，测试仍未通过",
+    "repair_unchanged": "修复未产生新改动，已暂停",
+    "workspace_tests_reduced": "复测执行的用例减少，已暂停",
     "workspace_conflict": "项目文件有其他改动，请比较原件和副本。",
     "workspace_scope": f"至少添加一个可修改的文件，文件总数不能超过 {ws.LIMIT}。",
     "workspace_asset": "PNG 或 ICO 文件头无效。",
@@ -74,6 +77,7 @@ class WorkspaceWindow:
             for name in config.get(key, [])
         }
         self.tests = tk.BooleanVar(value=config.get("tests", False))
+        self.repair = tk.BooleanVar(value=config.get("auto_repair", False))
         w = self.win = tk.Toplevel(chats.root, bg=BG)
         w.title("AI Relay  ·  工作环境接力")
         w.geometry(f"850x{min(720, w.winfo_screenheight() - 85)}")
@@ -115,7 +119,13 @@ class WorkspaceWindow:
         left(button(line, "添加可改文件", lambda: self.add("editable")))
         left(button(line, "添加只读文件", lambda: self.add("reference")))
         left(button(line, "移除", self.remove))
-        right(check(line, "在 Windows 容器中运行 unittest", self.tests), 0)
+        line = row(top, (8, 0))
+        left(check(line, "在 Windows 容器中运行 unittest", self.tests, self.sync_tests))
+        self.repair_button = right(
+            check(line, f"失败后自动修复并复测，最多 {ws.MAX_REPAIRS} 轮", self.repair),
+            0,
+        )
+        self.sync_tests()
         main = card(body, expand=True, pady=(12, 0), pad=(15, 12))
         line = row(main)
         self.count = left(label(line, "", 14, BLUE, True))
@@ -134,6 +144,11 @@ class WorkspaceWindow:
         self.status = label(main, "", 13, MUTED)
         self.status.pack(anchor="w", pady=(8, 0))
         self.refresh()
+
+    def sync_tests(self):
+        if not self.tests.get():
+            self.repair.set(False)
+        self.repair_button.config(state="normal" if self.tests.get() else "disabled")
 
     def error(self, exc):
         key = getattr(exc, "kind", None)
@@ -265,6 +280,7 @@ class WorkspaceWindow:
                 [n for n, m in self.files.items() if m == "editable"],
                 [n for n, m in self.files.items() if m == "reference"],
                 self.tests.get(),
+                self.repair.get(),
             )
             live = ws.snapshot(cfg)
             if live != self.contents:
@@ -275,6 +291,8 @@ class WorkspaceWindow:
                 if cfg["tests"]
                 else "不执行生成的代码。"
             )
+            if cfg["auto_repair"]:
+                note += f"\n允许将筛查后的失败用例、异常摘要和项目行号发回同一接手会话，最多再调用 {ws.MAX_REPAIRS} 次，消耗额外额度。"
             if not messagebox.askyesno(
                 "确认工作环境接力",
                 f"{self.root}\n\n可修改 {len(cfg['editable'])} 个文件，只读 {len(cfg['reference'])} 个文件。\n每次接力都将所选文本文件的最新内容及待合入改动交给接手方，包含连续接力。PNG 和 ICO 仅共享路径、大小和校验值。{note}\n\n大型项目发往 Gemini 时将分批交接，可能消耗更多额度。文件与结果以明文保存在本机。更换范围会重置待合入的版本。确认保存？",
@@ -306,6 +324,24 @@ class WorkspaceWindow:
             folder = ws.artifact(self.folder, attempt)
             report = load(folder / "report.json")
             log = (folder / "checks.txt").read_text(encoding="utf8")
+            history = self.state.get("workspace_history", [])
+            if len(history) > 1 and history[-1] == attempt:
+                prior = []
+                for n, key in enumerate(history[:-1]):
+                    lines = (
+                        (ws.artifact(self.folder, key) / "checks.txt")
+                        .read_text(encoding="utf8")
+                        .strip()
+                        .splitlines()
+                    )
+                    prior.append(
+                        f"第 {n + 1} 次检查    " + (lines[-1] if lines else "未通过")
+                    )
+                log = (
+                    "\n".join(prior)
+                    + f"\n自动修复 {len(history) - 1} 轮    ·    最后一次检查\n\n"
+                    + log
+                )
             diff = (folder / "changes.diff").read_text(encoding="utf8")
             record = self.state.get("workspace_last")
             ready = False

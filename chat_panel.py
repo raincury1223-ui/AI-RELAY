@@ -265,7 +265,10 @@ class Chats:
                     + str(len(config["editable"]))
                     + " 个可改文件  ·  "
                     + ("unittest" if config["tests"] else "语法检查")
+                    + ("  ·  自动修复已开启" if config.get("auto_repair") else "")
                 )
+                if state.get("workspace_repairs"):
+                    text += f"  ·  已请求 {state['workspace_repairs']} 轮修复"
             if flag and (state.get("follow") or state.get("memory")):
                 text += "\n" + ("长期记忆已开启   " if state.get("memory") else "")
                 if state.get("follow"):
